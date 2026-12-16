@@ -1,0 +1,6 @@
+schema: spec-driven
+
+context: |
+  Write all repository content and OpenSpec artifacts in English.
+  This repository is public. Use synthetic examples and placeholders only.
+  Exclude personal data, credentials, private paths, and real diary entries.

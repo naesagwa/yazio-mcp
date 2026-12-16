@@ -165,7 +165,7 @@ export const AddConsumedRecipeInputSchema = z.object({
   portion_count: z.number().positive().describe('Number of portions eaten, e.g. 1 or 0.5'),
 });
 export const AddQuickEntryInputSchema = z.object({
-  name: z.string().min(1).describe('Entry name, e.g. "Тартин Pinch"'),
+  name: z.string().min(1).describe('Entry name, e.g. "Avocado toast"'),
   date: ConsumedAtSchema,
   daytime: DaytimeSchema.describe('Type of meal (breakfast, lunch, dinner, snack)'),
   energy: z.number().nonnegative().describe('Total energy of the eaten amount in kcal (not per 100 g)'),
