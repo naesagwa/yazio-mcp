@@ -1,97 +1,70 @@
-# Yazio MCP Server <img src="https://assets.yazio.com/frontend/images/branded-logo-dark.svg" alt="Yazio Logo" width="104" height="28" />
+# Yazio MCP for macOS
 
-> [!IMPORTANT]
-> This is **not an official MCP server** and Yazio does **not provide an official API**.
+**Before connecting, understand that the model can read, change and delete your Yazio data.** One connection grants access to the operations below. Reads need no additional approval. Each mutation requires fresh confirmation from a trusted host. This CLI has no confirmation provider yet, so all mutations fail closed. Model messages and tool arguments cannot approve a change.
 
-An MCP (Model Context Protocol) server that connects Claude/Cursor to your Yazio nutrition data. Track your diet, search food products, and manage your nutrition goals directly from your AI assistant.
+This is an unofficial local fork. It uses an undocumented API. Account profile access is blocked. Returned diary text can still contain personal information. Only connect a client you trust.
 
-**Available on NPM**: `npx yazio-mcp`
+## Build and configure
 
-**Claude Desktop Extension**: ~~[yazio-mcp.mcpb](https://github.com/fliptheweb/yazio-mcp/releases/latest/download/yazio-mcp.mcpb)~~ — one-click install is [broken upstream](https://github.com/modelcontextprotocol/mcpb/issues/281), see [workaround](#claude-desktop-extension).
+Use macOS, Xcode Command Line Tools and Node.js 24 or newer with its matching headers. From the repository root run
 
-## ✨ Features
+```sh
+npm ci
+npm test
+npm run build
+node -p 'process.execPath'
+node -p 'require("node:path").resolve("dist/index.js")'
+```
 
-- 👤 **Profile & Goals** - Read your profile, settings, dietary preferences and daily goals
-- 🔍 **Food & Product Search** - Search Yazio's [food database](https://www.yazio.com/en/foods), get suggestions, and manage your own products
-- 📝 **Food Diary** - Log food and water, read entries and daily totals, and remove entries
-- 🥣 **Recipes** - Create, read, update and delete your own recipes
-- 🍽️ **Saved Meals** - Save sets of products as meals and manage them
-- ⭐ **Favorites** - Manage your favorite products and recipes
-- ⚖️ **Weight & Body** - Log weight, body fat, muscle, blood glucose and circumferences, and view the history
-- 🏃‍♂️ **Exercise & Activity** - Log exercises and the day's steps
-- 📓 **Diary Notes** - Read, write and clear daily notes and feeling tags
+Use the two printed paths below. Keep the whole build together. Only the build and development checks use npm.
 
-## 🚀 Quick Start
+In Keychain Access, create two generic password items in the login keychain. Use account name `default` for both. Set the item name (service) to `yazio-mcp.login` for the Yazio login and `yazio-mcp.password` for the password. Enter each value in the password field. Configure access for the selected Node executable only. Other scripts using that executable may share its Keychain access. Use a dedicated Node installation if needed. Unlock the keychain before starting. The server maintains `yazio-mcp.refresh` under the same account. For another account set `YAZIO_ACCOUNT` to a separate local alias and use that alias for both items. Never put credentials in the client configuration.
 
-Add the following JSON your MCP client configuration:
+## Codex
+
+In the Codex configuration use absolute paths. The example limits access to two reads.
+
+```toml
+[mcp_servers.yazio]
+command = "/absolute/path/to/node"
+args = ["/absolute/path/to/yazio-mcp/dist/index.js"]
+enabled_tools = ["get_user_goals", "get_user_note"]
+
+[mcp_servers.yazio.env]
+YAZIO_ENABLED_TOOLS = "get_user_goals,get_user_note"
+```
+
+Codex `enabled_tools` filters client tools. Set the server variable too to restrict resources and prompts that depend on the same operations. An empty server list disables all operations. Omit both lists for the default grant. For other stdio clients use the same command, arguments and environment.
 
 ```json
 {
   "mcpServers": {
     "yazio": {
-      "command": "npx",
-      "args": ["-y", "yazio-mcp"],
-      "env": {
-        "YAZIO_USERNAME": "your_email@emai.com",
-        "YAZIO_PASSWORD": "your_password"
-      }
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/yazio-mcp/dist/index.js"],
+      "env": { "YAZIO_ENABLED_TOOLS": "get_user_goals,get_user_note" }
     }
   }
 }
 ```
 
+Verify discovery and request goals. A missing or revoked refresh token triggers Keychain sign-in. Temporary refresh failures stop the request without reading the password. After verifying the new setup, remove any old password configuration and disable the previous server.
 
-### Claude Desktop (Extension)
+## Network isolation and rollback
 
-> [!WARNING]
-> One-click `.mcpb` install is broken by a Claude Desktop bug ([mcpb#281](https://github.com/modelcontextprotocol/mcpb/issues/281)). **Workaround:** download [yazio-mcp.zip](https://github.com/fliptheweb/yazio-mcp/releases/latest/download/yazio-mcp.zip), extract it, and use **Settings → Extensions → Advanced settings → Install Unpacked Extension**. Or just use the `npx` config above.
+The local CLI starts a separate HTTPS helper and applies a process-local macOS Seatbelt policy before accepting MCP traffic. Direct networking and child execution are denied in the MCP process. Only the helper can send requests, using the fixed origin `https://yzapi.yazio.com:443` without redirects. Keep the helper and native module with the trusted build. The exported library alone does not install this policy.
 
-### Claude Desktop (Manual)
+The native sandbox API is deprecated. Startup fails if macOS refuses the policy, including when another sandbox prevents installation. Do not bypass the guard. Run `node test/runtime.mjs` after building to verify isolation on your Mac. It checks startup without package managers, tests socket denials, sends credential-free requests to OAuth and goals, and checks independent Node connectivity. HTTP 400 and 401 are expected for the unsigned probes.
 
-`~/Library/Application Support/Claude/claude_desktop_config.json`
+For an authenticated check, run `node test/live-goals.mjs default` with a configured test alias. This signs in, stores any rotated refresh token and reads the goals once. Only a status code is printed.
 
-### Claude Code (CLI)
-
-```bash
-claude mcp add yazio -e YAZIO_USERNAME=your_email@email.com -e YAZIO_PASSWORD=your_password -- npx -y yazio-mcp
-```
-
-Verify with `claude mcp list`.
-
-### Cursor
-
-There are a few ways to add the server:
-
-- **Settings UI** (easiest) — `Settings → MCP → + Add new MCP server`, then fill in the command, args, and env
-- **Project config** — add JSON to `.cursor/mcp.json` in your project root
-- **Global config** — add JSON to `~/.cursor/mcp.json` (applies to all projects)
-
-
-## 💡 Use Cases
-
-![Showcase](https://github.com/user-attachments/assets/3aa47086-d40e-408c-ba51-cbe8cf165404)
-
-### 📈 Analyze Your Nutrition Trends
-> *"Get my nutrition data for the last week and analyze my eating patterns"*
-
-Claude can retrieve your daily summaries, identify trends, and provide insights about your eating habits, macro distribution, and areas for improvement.
-
-### 🔍 Search Food Products
-> *"Search for 'chicken breast' in the Yazio database"*
-
-Find detailed nutritional information for any food product, including calories, macros, vitamins, and minerals.
-
-### 📝 Add Forgotten Meals
-> *"Add 200g of grilled salmon for yesterday's dinner"*
-
-Easily log meals you forgot to track in the Yazio app directly from Claude or Cursor.
+To roll back, disconnect the client and stop the server. Its process policy ends on exit. Restore a verified local build and its matching configuration. Remove the three Keychain items for the alias if retiring the connection.
 
 ## 🛠️ Available Tools
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| **👤 Profile & Goals** | | |
-| `get_user` | Get user profile | - |
+| **👤 Settings & Goals** | | |
 | `get_user_settings` | Get user preferences | - |
 | `get_user_dietary_preferences` | Get dietary preferences | - |
 | `get_user_goals` | Get nutrition goals | `date` (optional) |
@@ -161,61 +134,6 @@ Easily log meals you forgot to track in the Yazio app directly from Claude or Cu
 | **📓 Diary Notes** | | |
 | `get_user_note` | Get the diary note and feeling tags for a date | `date` |
 | `set_user_note` | Set the diary note and/or feeling tags for a date; `note: null` and `tags: []` clear the day | `date`, `note`, `tags` |
-
-## Test Connection
-
-```bash
-YAZIO_USERNAME='your_email' YAZIO_PASSWORD='your_password' npx yazio-mcp
-```
-
-## 📦 Use the API Client
-
-The package also exports the Yazio API client that the server uses:
-
-```bash
-npm install yazio-mcp
-```
-
-```ts
-import { YazioApi } from 'yazio-mcp';
-
-const yazio = new YazioApi({ username: 'your_email@email.com', password: 'your_password' });
-const goals = await yazio.getGoals();
-const entries = await yazio.getConsumedItems('2026-01-15');
-```
-
-## ❕ Disclaimers
-
-- **Credentials**: Your Yazio credentials are only used for auth on Yazio servers
-- **Use at Your Own Risk**: API changes could affect functionality
-
-> **Gotcha: the Yazio app may cache each day's items.** It may keep the item list of a day from the first time it shows that day. Entries logged here later count in the totals, but get no row in the meal.
-> - Log out of the app and in again to see the rows.
-> - Or edit and delete them here: `get_user_consumed_items`, then `remove_user_consumed_item`.
-> - Or log first, then open the app.
-
-## 📋 Requirements
-
-- Node.js 20+ (for npx)
-- Valid Yazio account
-- MCP-compatible client (Claude Desktop, Cursor, etc.)
-
-# Development
-1. Download the repository
-2. Point to local copy in your mcp config
-3. Debugging:
-
-```
-YAZIO_USERNAME=X YAZIO_PASSWORD=X npx -y @modelcontextprotocol/inspector npx <local-path>/yazio-mcp
-```
-
-## Releasing
-
-Publishing a GitHub Release publishes the package. Release Drafter keeps a stable and a beta draft up to date.
-
-- **Beta:** publish the beta draft (tag `vX.Y.Z-beta.N`, marked as pre-release). It goes to npm `beta`: `npx yazio-mcp@beta`.
-- **Stable:** run `npm run release:prepare -- X.Y.Z`, commit and merge, then publish the stable draft with tag `vX.Y.Z`. It goes to npm `latest` and the MCP Registry.
----
 
 ## 📄 License
 

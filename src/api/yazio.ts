@@ -1,5 +1,5 @@
 // Endpoints are based on https://github.com/juriadams/yazio by Juri Adams and its contributors.
-import { YazioApiError, YazioHttp, type Credentials, type YazioHttpOptions } from './http.js';
+import { YazioApiError, YazioHttp, type Credentials, type CredentialStore, type YazioHttpOptions } from './http.js';
 import * as S from './schemas.js';
 import type {
   AddConsumedItemsDto,
@@ -32,7 +32,7 @@ export const today = (): string => {
 export class YazioApi {
   readonly http: YazioHttp;
 
-  constructor(credentials: Credentials, options?: YazioHttpOptions) {
+  constructor(credentials: Credentials | CredentialStore, options?: YazioHttpOptions) {
     this.http = new YazioHttp(credentials, options);
   }
 

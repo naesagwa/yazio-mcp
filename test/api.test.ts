@@ -148,7 +148,7 @@ test('retries once with a new token after a 401', async () => {
   );
 });
 
-test('errors carry status and response body', async () => {
+test('errors carry only a safe code and status', async () => {
   const { api } = mockApi((c) =>
     c.url.endsWith('/user/products') ? json([{ property_path: 'name', message: 'blank' }], 400) : undefined,
   );
@@ -165,7 +165,7 @@ test('errors carry status and response body', async () => {
       producer: null,
     }),
     (error: unknown) =>
-      error instanceof YazioApiError && error.status === 400 && error.message.includes('POST /user/products') && error.body.includes('blank'),
+      error instanceof YazioApiError && error.status === 400 && error.message === 'HTTP_FAILED' && !JSON.stringify(error).includes('blank'),
   );
 });
 
@@ -174,63 +174,22 @@ test('login errors do not leak the response body', async () => {
   await assert.rejects(api.getUser(), (error: unknown) => error instanceof Error && !error.message.includes('user@example.com'));
 });
 
-test('an unexpected token response is logged without the tokens and still used', async () => {
-  const { api, apiCalls } = mockApi((c) =>
-    c.url.endsWith('/oauth/token')
-      ? json({ token_type: 'bearer', access_token: 'secret-access', refresh_token: 'secret-refresh', expires_in: '3600' })
-      : undefined,
-  );
-  const warnings: string[] = [];
-  const consoleError = console.error;
-  console.error = (message: string) => warnings.push(message);
-  try {
-    await api.removeConsumedItems(['x']);
-  } finally {
-    console.error = consoleError;
-  }
-  assert.equal(apiCalls()[0].headers.Authorization, 'Bearer secret-access');
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /expires_in/);
-  assert.doesNotMatch(warnings[0], /secret-/);
-});
-
-test('responses are validated: extra fields pass, mismatches are logged and passed on', async () => {
-  const { api } = mockApi((c) => {
-    if (c.url.includes('/user/water-intake')) return json({ water_intake: 750, gateway: null, source: null, new_field: 1 });
-    if (c.url.includes('/user/dietary-preferences')) return json({ restriction: 42 });
-    return undefined;
-  });
-
-  assert.deepEqual(await api.getWaterIntake('2026-11-06'), { water_intake: 750, gateway: null, source: null, new_field: 1 });
-
-  const warnings: string[] = [];
-  const consoleError = console.error;
-  console.error = (message: string) => warnings.push(message);
-  try {
-    assert.deepEqual(await api.getDietaryPreferences(), { restriction: 42 });
-  } finally {
-    console.error = consoleError;
-  }
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /GET \/user\/dietary-preferences returned an unexpected response shape[\s\S]*restriction/);
+test('malformed tokens and responses fail closed', async () => {
+  const { api, apiCalls } = mockApi(() => json({ token_type: 'bearer', access_token: 'secret-access', refresh_token: 'secret-refresh', expires_in: '3600' }));
+  await assert.rejects(api.removeConsumedItems(['x']), /INVALID_TOKEN_RESPONSE/);
+  assert.equal(apiCalls().length, 0);
+  await assert.rejects(mockApi(c => c.method === 'GET' ? json({ restriction: 42 }) : undefined).api.getDietaryPreferences(), /INVALID_RESPONSE/);
 });
 
 test('date queries are sent unchanged', async () => {
   const { api, apiCalls } = mockApi((c) => (c.method === 'GET' ? json({}) : undefined));
 
-  // The empty mock responses only log a schema warning; the URLs matter here
-  const consoleError = console.error;
-  console.error = () => {};
-  try {
-    await api.getConsumedItems('2026-11-06');
-    await api.getDailySummary('2026-11-06');
-    await api.getWaterIntake('2026-11-06');
-    await api.getSuggestedProducts('dinner', '2026-11-06');
-    await api.getGoals('2026-11-06');
-    await api.getWeightHistory('2026-01-01', '2026-11-06');
-  } finally {
-    console.error = consoleError;
-  }
+  await assert.rejects(api.getConsumedItems('2026-11-06'), /INVALID_RESPONSE/);
+  await assert.rejects(api.getDailySummary('2026-11-06'), /INVALID_RESPONSE/);
+  await assert.rejects(api.getWaterIntake('2026-11-06'), /INVALID_RESPONSE/);
+  await assert.rejects(api.getSuggestedProducts('dinner', '2026-11-06'), /INVALID_RESPONSE/);
+  await assert.rejects(api.getGoals('2026-11-06'), /INVALID_RESPONSE/);
+  await assert.rejects(api.getWeightHistory('2026-01-01', '2026-11-06'), /INVALID_RESPONSE/);
 
   assert.deepEqual(
     apiCalls().map((c) => c.url.replace(API_BASE_URL, '')),
@@ -413,17 +372,17 @@ test('streak, coin and other endpoints from the weeebdev fork use their paths', 
   try {
     await api.getStreak();
     await api.addStreakDay('2026-11-06', { daytimes: ['breakfast'], streak_count: 3, freeze_count: 0 });
-    await api.getWallet();
-    await api.getClaimables();
+    await assert.rejects(api.getWallet(), /INVALID_RESPONSE/);
+    await assert.rejects(api.getClaimables(), /INVALID_RESPONSE/);
     await api.createClaimable('c0ffee00-0000-4000-8000-000000000000', 'TRACKING_MORNING_CHEST_V1');
     await api.claimClaimable('c0ffee00-0000-4000-8000-000000000000');
     await api.autoclaimClaimables('lunch', '2026-11-06');
-    await api.getShopItems();
-    await api.getSubscription();
+    await assert.rejects(api.getShopItems(), /INVALID_RESPONSE/);
+    await assert.rejects(api.getSubscription(), /INVALID_RESPONSE/);
     await api.getMealImages('2026-11-06');
     await api.getFastingCountdowns();
-    await api.getFastingHistory();
-    await api.getLatestConsumedItems(10);
+    await assert.rejects(api.getFastingHistory(), /INVALID_RESPONSE/);
+    await assert.rejects(api.getLatestConsumedItems(10), /INVALID_RESPONSE/);
     await api.updateGoals({ water: 2500 }, '2026-11-06');
     await api.updateUser({ first_name: 'Ann' });
   } finally {
@@ -465,7 +424,7 @@ test('the user agent goes only to the API versions that check it', async () => {
   const fetchMock = async (input: string | URL | Request, init: RequestInit = {}) => {
     if (String(input).endsWith('/oauth/token')) return tokenResponse(1);
     calls.push({ url: String(input).replace(`${API_URL}/`, ''), userAgent: (init.headers as Record<string, string>)['User-Agent'] });
-    return json({});
+    return json({ currencies: [] });
   };
   const api = new YazioApi({ username: 'u', password: 'p' }, { fetch: fetchMock as typeof fetch, userAgent: 'YAZIO/27.0.0' });
 

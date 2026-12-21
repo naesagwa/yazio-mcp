@@ -1,12 +1,8 @@
 import * as z from "zod";
 import {
-  DailySummarySchema,
   DateTimeStringSchema,
   DaytimeSchema,
-  GoalsSchema,
   ProductCategorySchema,
-  ProductSchema,
-  ProductSearchResultsSchema,
   ServingNameSchema,
   TrainingNameSchema,
   BodyValueTypeSchema,
@@ -42,7 +38,6 @@ export const EmptyInputSchema = z.object({});
 
 export const GetFoodEntriesInputSchema = DateInputSchema;
 export const GetDailySummaryInputSchema = DateInputSchema;
-export const GetUserInfoInputSchema = EmptyInputSchema;
 export const GetUserWeightInputSchema = z.object({
   date: DateStringSchema.optional().describe('Returns the last weight entry up to this date (defaults to today)')
 });
@@ -52,27 +47,6 @@ export const GetUserWeightHistoryInputSchema = z.object({
 });
 export const GetWaterIntakeInputSchema = DateInputSchema;
 export const SearchProductsInputSchema = QueryInputSchema;
-// The SDK fails a tool call whose structuredContent doesn't match its outputSchema, while API
-// responses that don't match their schema are only logged. Output schemas therefore accept any field
-// as missing or null and enums as any string.
-function lenient(schema: z.ZodType): z.ZodType {
-  if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) return lenient(schema.unwrap() as z.ZodType);
-  if (schema instanceof z.ZodObject) {
-    const shape = Object.fromEntries(
-      Object.entries(schema.shape as Record<string, z.ZodType>).map(([key, field]) => [key, lenient(field).nullish()]),
-    );
-    return z.looseObject(shape);
-  }
-  if (schema instanceof z.ZodArray) return z.array(lenient(schema.element as z.ZodType));
-  if (schema instanceof z.ZodRecord) return z.record(z.string(), lenient(schema.valueType as z.ZodType).nullish());
-  if (schema instanceof z.ZodEnum) return z.string();
-  return schema;
-}
-
-export const SearchProductsOutputSchema = z.object({ products: lenient(ProductSearchResultsSchema) });
-export const GetProductOutputSchema = lenient(ProductSchema);
-export const GetUserGoalsOutputSchema = lenient(GoalsSchema);
-export const GetUserDailySummaryOutputSchema = lenient(DailySummarySchema);
 export const GetProductInputSchema = z.object({
   id: ProductIdSchema.describe('Product ID to get details for')
 });
@@ -358,7 +332,6 @@ export const GetUserStreakInputSchema = EmptyInputSchema;
 export type Daytime = z.infer<typeof DaytimeSchema>;
 export type GetFoodEntriesInput = z.infer<typeof GetFoodEntriesInputSchema>;
 export type GetDailySummaryInput = z.infer<typeof GetDailySummaryInputSchema>;
-export type GetUserInfoInput = z.infer<typeof GetUserInfoInputSchema>;
 export type GetUserWeightInput = z.infer<typeof GetUserWeightInputSchema>;
 export type GetUserWeightHistoryInput = z.infer<typeof GetUserWeightHistoryInputSchema>;
 export type GetWaterIntakeInput = z.infer<typeof GetWaterIntakeInputSchema>;

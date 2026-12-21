@@ -1,5 +1,6 @@
 // Based on https://github.com/juriadams/yazio by Juri Adams and its contributors.
-import * as z from 'zod';
+import { DisclosureGuard } from './disclosure.js';
+import type * as z from 'zod';
 import { TokenResponseSchema } from './schemas.js';
 
 export const API_URL = 'https://yzapi.yazio.com';
@@ -13,13 +14,18 @@ export const DEFAULT_CLIENT_ID = '1_4hiybetvfksgw40o0sog4s884kwc840wwso8go4k8c04
 export const DEFAULT_CLIENT_SECRET = '6rok2m65xuskgkgogw40wkkk8sw0osg84s8cggsc4woos4s8o';
 
 const EXPIRY_MARGIN_MS = 60_000;
-const MAX_ERROR_BODY_LENGTH = 1000;
 
 export interface Credentials {
   username: string;
   password: string;
   clientId?: string;
   clientSecret?: string;
+}
+
+export interface CredentialStore {
+  readRefresh(): string | undefined;
+  saveRefresh(token: string): void;
+  login(): Credentials;
 }
 
 export interface Token {
@@ -48,35 +54,52 @@ export interface YazioHttpOptions {
 }
 
 export class YazioApiError extends Error {
-  constructor(
-    readonly method: string,
-    readonly path: string,
-    readonly status: number,
-    readonly statusText: string,
-    readonly body: string,
-  ) {
-    const detail = body ? ` - ${body.slice(0, MAX_ERROR_BODY_LENGTH)}` : '';
-    super(`${method} ${path} failed: ${status} ${statusText}${detail}`);
+  constructor(readonly status: number) {
+    super('HTTP_FAILED');
     this.name = 'YazioApiError';
   }
 }
+
+class Revoked extends Error {}
 
 export class YazioHttp {
   private readonly fetch: typeof fetch;
   private token: Token | null = null;
   private pendingToken: Promise<Token> | null = null;
-  private readonly credentials: Credentials;
+  private readonly credentials: Credentials | CredentialStore;
   private readonly userAgent?: string;
 
-  constructor(credentials: Credentials, options: YazioHttpOptions = {}) {
+  constructor(credentials: Credentials | CredentialStore, options: YazioHttpOptions = {}) {
     this.credentials = credentials;
     this.fetch = options.fetch ?? globalThis.fetch;
     this.userAgent = options.userAgent;
   }
 
+  private mcp = false;
+  private guard = new DisclosureGuard();
+
+  assertSafe(value: unknown) {
+    this.guard.check(value);
+  }
+
+  restrictToMcp() {
+    this.mcp = true;
+    if ('username' in this.credentials) this.guard.observe(this.credentials);
+    this.guard.observe(this.token);
+    this.guard.observe([DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET], true);
+  }
+
   async request<T = void>(method: string, path: string, options: RequestOptions<T> = {}): Promise<T> {
     const version = options.version ?? DEFAULT_API_VERSION;
     const url = this.buildUrl(version, path, options.query);
+    if (this.mcp) {
+      const pathname = new URL(url).pathname;
+      if (
+        /%(?:25|2f|5c|3f|23)/i.test(pathname) ||
+        /^\/(?:v\d+\/)*user\/*$/i.test(decodeURIComponent(pathname).replace(/\/+/g, '/'))
+      )
+        throw Error('PROFILE_DENIED');
+    }
     const userAgent = Number(version.slice(1)) >= MIN_USER_AGENT_GATED_VERSION ? this.userAgent : undefined;
     const send = (token: Token) => this.send(method, url, token, options.body, userAgent);
     let token = await this.authenticate();
@@ -85,23 +108,27 @@ export class YazioHttp {
     // The server can revoke a token before expires_at; renew it once and retry
     if (response.status === 401) {
       this.invalidate(token);
+      // A retry of a mutation would need a new trusted confirmation.
+      if (this.mcp && method !== 'GET') throw new YazioApiError(401);
       token = await this.authenticate();
       response = await send(token);
     }
 
     if (!response.ok) {
-      throw new YazioApiError(method, path, response.status, response.statusText, await response.text());
+      throw new YazioApiError(response.status);
     }
 
-    if (!options.schema) return undefined as T;
+    if (!options.schema) {
+      if (this.mcp && method === 'GET') throw Error('NO_SCHEMA');
+      return undefined as T;
+    }
 
-    const text = await response.text();
-    const data: unknown = text ? JSON.parse(text) : undefined;
+    const data: unknown = await this.parse(response);
+    if (this.mcp) this.guard.observe(data);
     const result = options.schema.safeParse(data);
     if (result.success) return result.data;
 
-    console.error(`⚠️ ${method} ${path} returned an unexpected response shape:\n${z.prettifyError(result.error)}`);
-    return data as T;
+    throw Error('INVALID_RESPONSE');
   }
 
   async authenticate(): Promise<Token> {
@@ -121,44 +148,64 @@ export class YazioHttp {
   }
 
   private async renewToken(): Promise<Token> {
-    const refreshToken = this.token?.refresh_token;
+    const refreshToken = 'readRefresh' in this.credentials ? this.credentials.readRefresh() : this.token?.refresh_token;
     const refreshed = refreshToken
-      ? await this.requestToken({ grant_type: 'refresh_token', refresh_token: refreshToken }).catch(() => null)
+      ? await this.requestToken({ grant_type: 'refresh_token', refresh_token: refreshToken }).catch((error) => {
+          if (error instanceof Revoked) return null;
+          throw error;
+        })
       : null;
     if (refreshed) {
       this.token = refreshed;
       return refreshed;
     }
+    const login = 'login' in this.credentials ? this.credentials.login() : this.credentials;
     this.token = await this.requestToken({
       grant_type: 'password',
-      username: this.credentials.username,
-      password: this.credentials.password,
+      username: login.username,
+      password: login.password,
     });
     return this.token;
   }
 
   private async requestToken(grant: Record<string, string>): Promise<Token> {
+    if (this.mcp) this.guard.observe(grant);
     const response = await this.fetch(`${API_URL}/${DEFAULT_API_VERSION}/oauth/token`, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        client_id: this.credentials.clientId ?? DEFAULT_CLIENT_ID,
-        client_secret: this.credentials.clientSecret ?? DEFAULT_CLIENT_SECRET,
+        client_id: ('clientId' in this.credentials ? this.credentials.clientId : undefined) ?? DEFAULT_CLIENT_ID,
+        client_secret:
+          ('clientSecret' in this.credentials ? this.credentials.clientSecret : undefined) ?? DEFAULT_CLIENT_SECRET,
         ...grant,
       }),
     });
     if (!response.ok) {
+      if (
+        grant.grant_type === 'refresh_token' &&
+        [400, 401].includes(response.status) &&
+        (await this.parse(response))?.error === 'invalid_grant'
+      )
+        throw new Revoked();
       // Don't echo the body: it can repeat the submitted credentials
-      throw new YazioApiError('POST', '/oauth/token', response.status, response.statusText, '');
+      throw new YazioApiError(response.status);
     }
-    const data: unknown = await response.json();
+    const data: unknown = await this.parse(response);
+    if (this.mcp) this.guard.observe(data);
     const result = TokenResponseSchema.safeParse(data);
-    if (!result.success) {
-      console.error(`⚠️ POST /oauth/token returned an unexpected response shape:\n${z.prettifyError(result.error)}`);
+    if (!result.success) throw Error('INVALID_TOKEN_RESPONSE');
+    const token = result.data;
+    if ('saveRefresh' in this.credentials) this.credentials.saveRefresh(token.refresh_token);
+    return { ...token, expires_at: Date.now() + token.expires_in * 1000 };
+  }
+
+  private async parse(response: Response) {
+    try {
+      return await response.json();
+    } catch {
+      throw Error('INVALID_RESPONSE');
     }
-    const token = (result.success ? result.data : data) as Omit<Token, 'expires_at'>;
-    // Without a numeric expires_in the token counts as expired, so the next call logs in again
-    return { ...token, expires_at: Date.now() + Number(token.expires_in) * 1000 };
   }
 
   private send(method: string, url: string, token: Token, body: unknown, userAgent?: string): Promise<Response> {
@@ -166,6 +213,7 @@ export class YazioHttp {
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (userAgent) headers['User-Agent'] = userAgent;
     return this.fetch(url, {
+      redirect: 'error',
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),

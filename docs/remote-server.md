@@ -8,7 +8,7 @@ The stdio server works only on the machine where it is installed. A remote serve
 |---|---|
 | `src/api/` | The Yazio API client (`YazioApi`): login, token renewal, endpoints, schemas |
 | `src/server.ts` | `createServer(client: YazioApi): McpServer`: all tools, resources and prompts. It reads no environment variables and starts nothing. |
-| `src/index.ts` | The stdio entry point: it reads `YAZIO_USERNAME` and `YAZIO_PASSWORD`, creates one `YazioApi`, and calls `serveStdio(() => createServer(client))` |
+| `src/index.ts` | Local macOS stdio server with Keychain authentication and process isolation |
 
 The remote server is one more entry point next to `src/index.ts`. It calls the same `createServer`, with a different `YazioApi` for each user. Do not copy tools into the remote entry point. Add a new tool to `src/server.ts`, and both servers get it.
 
@@ -33,7 +33,7 @@ Keep the code generic: it must not depend on one host. A setup such as the Raspb
 On every host:
 
 - All configuration comes from environment variables (see the table below). A deploy template can then fill every value, and the user edits no files.
-- The remote libraries go in `devDependencies` only. `dependencies` in `package.json` stays empty, so `npx yazio-mcp` installs nothing.
+- Keep remote libraries separate from the local build.
 - The code needs no build step other than `npm ci` and `npm run build`.
 
 ## Steps
@@ -79,7 +79,7 @@ On every host:
 
    Test on a preview deployment that `request.url` in the function still shows the original path (`/mcp`, `/token`). The Vercel docs do not say that for a rewrite. If it does not, give each path its own rewrite with a query parameter.
 
-6. Build `dist/remote.js` as a second build entry point for Node hosts. It starts an HTTP server on `HOST` and `PORT` with the same `fetch` handler, through a small adapter such as `srvx` or `@hono/node-server`. Keep it out of `dist/index.js`, so the stdio package that users install with `npx` does not get bigger.
+6. Build `dist/remote.js` as a second build entry point for Node hosts. It starts an HTTP server on `HOST` and `PORT` with the same `fetch` handler, through a small adapter such as `srvx` or `@hono/node-server`.
 
 7. Take `PUBLIC_URL` from the configuration when it is set. When it is not set, use the origin of the request (`new URL(request.url).origin`). Then Vercel and most VPS setups need no value.
 
@@ -92,10 +92,9 @@ On every host:
 | `PUBLIC_URL` | No | The HTTPS URL that clients use. The OAuth metadata and redirects use it. The default is the origin of the request. |
 | `HOST` | No | `dist/remote.js` only. The listen address. The default is `127.0.0.1`. Set `0.0.0.0` on a platform that connects to the process from outside, such as Railway or Render. |
 | `PORT` | No | `dist/remote.js` only. The default is `3000`. |
-| `YAZIO_CLIENT_ID`, `YAZIO_CLIENT_SECRET` | No | The same optional overrides as the stdio server. |
 
 The server does not need a Yazio username or password in its configuration. Each user types their own Yazio login on the sign-in page.
 
 ## Publishing
 
-The remote server is a service that people deploy from the repository. It does not need an npm package, a Docker image or an MCP Registry entry. Publish it to npm only if self-hosters ask for an `npx` command, for example as a second `bin` in `yazio-mcp`.
+Remote hosting is outside the local fork’s supported configuration.

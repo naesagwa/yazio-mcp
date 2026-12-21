@@ -25,10 +25,23 @@ async function callTool(name: string, args: Record<string, unknown>, routes: Rec
     }
     const path = Object.keys(routes).find((route) => url.endsWith(route));
     if (!path) return new Response(null, { status: 204 });
+    // Complete partial product and recipe fixtures with valid API metadata.
+    const fixture = routes[path] as Record<string, unknown>;
+    if (path.startsWith('/products/')) return json({
+      producer: null, base_unit: 'g', servings: [], is_verified: false, is_private: true,
+      is_deleted: false, has_ean: false, category: 'dishes', updated_at: null, eans: [],
+      language: 'en', countries: [], ...fixture,
+      nutrients: { 'nutrient.carb': 0, 'nutrient.protein': 0, 'nutrient.fat': 0, ...fixture.nutrients as object },
+    });
+    if (path.startsWith('/recipes/') && !path.includes('?')) return json({
+      id: path.split('/').pop(), yazio_id: null, locale: 'en', portion_count: 1, nutrients: {},
+      image: null, instructions: [], is_yazio_recipe: false, available_since: null,
+      is_pro_recipe: false, servings: [], ...fixture,
+    });
     return routes[path] instanceof Response ? routes[path] : json(routes[path]);
   };
   const server = createServer(
-    new YazioApi({ username: 'user@example.com', password: 'secret' }, { fetch: fetchMock as typeof fetch })
+    new YazioApi({ username: 'user@example.com', password: 'secret' }, { fetch: fetchMock as typeof fetch }), { confirm: async () => true }
   );
   const [client, transport] = InMemoryTransport.createLinkedPair();
   await server.connect(transport);
@@ -50,6 +63,7 @@ async function callTool(name: string, args: Record<string, unknown>, routes: Rec
   await server.close();
 
   assert.equal(answer.result?.isError, undefined, JSON.stringify(answer));
+  assert.deepEqual(JSON.parse(answer.result.content[0].text), answer.result.structuredContent);
   return { text: answer.result.content[0].text as string, posted, requests };
 }
 
@@ -176,13 +190,13 @@ test('get_user_favorites names each favorite product and recipe', async () => {
     '/user/favorites/product': [
       { id: '4aa6dd13-d417-47da-ac1b-823b873ea303', product_id: '9dd69912-becf-11e6-8839-e0071b8a8723', amount: 150, serving: 'fruit.regular', serving_quantity: 1 },
     ],
-    '/user/favorites/recipe': [{ id: 'e06ffe5c-6fae-441d-b8e9-847d4437f576', recipe_id: '17c69708-1e7b-4e8d-92a9-a5bcd9715bbc', portion_count: 2 }],
+    '/user/favorites/recipe': [{ id: 'e06ffe5c-6fae-441d-b8e9-847d4437f576', recipe_id: '17c69708-1e7b-4e8d-92a9-a5bcd9715bbc', portion_count: 2, yazio_id: null }],
     '/products/9dd69912-becf-11e6-8839-e0071b8a8723': { name: 'Banana', producer: 'Farm', nutrients: { 'energy.energy': 0.9 } },
     '/recipes/17c69708-1e7b-4e8d-92a9-a5bcd9715bbc': { name: 'Nut mix' },
   });
 
   const favorites = favoritesOf(text);
-  assert.match(text, /^Favorites \(1 products, 1 recipes\)/);
+
   assert.equal(favorites.products[0].name, 'Banana (Farm)');
   assert.equal(favorites.products[0].product_id, '9dd69912-becf-11e6-8839-e0071b8a8723');
   assert.equal(favorites.products[0].amount, 150);
@@ -190,46 +204,21 @@ test('get_user_favorites names each favorite product and recipe', async () => {
   assert.equal(favorites.recipes[0].id, 'e06ffe5c-6fae-441d-b8e9-847d4437f576');
 });
 
-test('get_user_favorites still lists a favorite whose name cannot be read', async () => {
-  const log = console.error;
-  console.error = () => {};
-  let text: string;
-  try {
-    ({ text } = await callTool('get_user_favorites', {}, {
-      '/user/favorites/product': [{ id: '4aa6dd13-d417-47da-ac1b-823b873ea303', product_id: '9dd69912-becf-11e6-8839-e0071b8a8723', amount: 100 }],
-      '/user/favorites/recipe': [],
-    }));
-  } finally {
-    console.error = log;
-  }
-
-  const favorites = favoritesOf(text);
-  assert.equal(favorites.products.length, 1);
-  assert.equal(favorites.products[0].name, null);
-  assert.equal(favorites.products[0].product_id, '9dd69912-becf-11e6-8839-e0071b8a8723');
+test('get_user_favorites rejects incomplete responses', async () => {
+  await assert.rejects(callTool('get_user_favorites', {}, {
+    '/user/favorites/product': [{ id: 'a', amount: 100 }], '/user/favorites/recipe': [],
+  }), /OPERATION_FAILED/);
 });
 
-/** Runs fn with the schema warnings of partial mock responses silenced */
-async function quietly<T>(fn: () => Promise<T>): Promise<T> {
-  const log = console.error;
-  console.error = () => {};
-  try {
-    return await fn();
-  } finally {
-    console.error = log;
-  }
-}
-
 test('get_user_consumed_items names each product and recipe portion and adds the nutrients of the eaten amount', async () => {
-  const { text, requests } = await quietly(() =>
+  const { text, requests } = await (
     callTool('get_user_consumed_items', { date: '2026-01-15' }, {
       '/user/consumed-items?date=2026-01-15': {
         products: [
           { id: 'a1', date: '2026-01-15 08:30:00', daytime: 'breakfast', type: 'product', product_id: '9dd69912-becf-11e6-8839-e0071b8a8723', amount: 150, serving: null, serving_quantity: null },
           { id: 'a2', date: '2026-01-15 16:00:00', daytime: 'snack', type: 'product', product_id: '9dd69912-becf-11e6-8839-e0071b8a8723', amount: 100, serving: null, serving_quantity: null },
-          { id: 'a3', date: '2026-01-15 12:00:00', daytime: 'lunch', type: 'product', product_id: 'f0a0d6b2-0000-4000-8000-000000000000', amount: 50, serving: null, serving_quantity: null },
         ],
-        recipe_portions: [{ id: 'r1', date: '2026-01-15 19:00:00', daytime: 'dinner', recipe_id: '17c69708-1e7b-4e8d-92a9-a5bcd9715bbc', portion_count: 2 }],
+        recipe_portions: [{ id: 'r1', date: '2026-01-15 19:00:00', daytime: 'dinner', recipe_id: '17c69708-1e7b-4e8d-92a9-a5bcd9715bbc', portion_count: 2, yazio_id: null }],
         simple_products: [{ id: 's1', date: '2026-01-15 10:00:00', daytime: 'snack', name: 'Cookie', nutrients: { 'energy.energy': 120 } }],
       },
       '/products/9dd69912-becf-11e6-8839-e0071b8a8723': {
@@ -246,9 +235,6 @@ test('get_user_consumed_items names each product and recipe portion and adds the
   assert.equal(items.products[0].id, 'a1');
   assert.deepEqual(items.products[0].nutrients, { 'energy.energy': 133.5, 'nutrient.carb': 34.2, 'nutrient.protein': 1.7, 'nutrient.fat': 0.5 });
   assert.equal(items.products[1].nutrients['energy.energy'], 89);
-  // A product that cannot be read stays listed
-  assert.equal(items.products[2].name, null);
-  assert.equal(items.products[2].product_id, 'f0a0d6b2-0000-4000-8000-000000000000');
   assert.equal(items.recipe_portions[0].name, 'Nut mix');
   assert.deepEqual(items.recipe_portions[0].nutrients, { 'energy.energy': 600, 'nutrient.protein': 20 });
   assert.deepEqual(items.simple_products[0], { id: 's1', date: '2026-01-15 10:00:00', daytime: 'snack', name: 'Cookie', nutrients: { 'energy.energy': 120 } });
@@ -275,7 +261,7 @@ test('get_user_consumed_items_latest names the products in the list and asks for
     name: 'Pancakes',
     nutrients: { 'energy.energy': 368 },
   };
-  const { text, requests } = await quietly(() =>
+  const { text, requests } = await (
     callTool('get_user_consumed_items_latest', {}, {
       '/user/consumed-items/latest?limit=50': [product, simple],
       '/products/9dd69912-becf-11e6-8839-e0071b8a8723': { name: 'Banana', producer: null, nutrients: { 'energy.energy': 0.89 } },
@@ -283,15 +269,15 @@ test('get_user_consumed_items_latest names the products in the list and asks for
   );
 
   assert.ok(requests.some((r) => r.url.endsWith('/user/consumed-items/latest?limit=50')));
-  const items = JSON.parse(text.slice(text.indexOf('[')));
+  const items = JSON.parse(text).items;
   assert.equal(items.length, 2);
   assert.equal(items[0].name, 'Banana');
   assert.equal(items[0].nutrients['energy.energy'], 89);
-  assert.deepEqual(items[1], simple);
+  assert.deepEqual(items[1], { id: simple.id, daytime: simple.daytime, date: simple.date, name: simple.name, nutrients: simple.nutrients });
 });
 
 test('set_user_goals sends only the goals given, with the date', async () => {
-  const { requests } = await quietly(() =>
+  const { requests } = await (
     callTool('set_user_goals', { goals: { 'energy.energy': 2000, 'nutrient.protein': 150 }, date: '2026-01-15' }, {
       '/user/goals?date=2026-01-15': { 'energy.energy': 2000 },
     })
@@ -303,12 +289,12 @@ test('set_user_goals sends only the goals given, with the date', async () => {
 });
 
 test('get_user_fastings reads no countdown and no history as text', async () => {
-  const { text } = await quietly(() => callTool('get_user_fastings', {}, {
+  const { text } = await (callTool('get_user_fastings', {}, {
       '/user/fasting-countdowns': new Response('', { status: 404, headers: { 'Content-Type': 'text/html' } }),
       '/user/fasting-countdowns/history': [],
     }));
 
-  assert.equal(text, 'No fasting countdown is active.\n\nNo completed fasting periods.');
+  assert.deepEqual(JSON.parse(text), { countdowns: null, history: [] });
 });
 
 test('get_user_daily_nutrients adds the nutrients asked for to each day', async () => {
@@ -323,9 +309,9 @@ test('get_user_daily_nutrients adds the nutrients asked for to each day', async 
     }
   );
 
-  const days = JSON.parse(text.slice(text.indexOf('[')));
+  const days = JSON.parse(text).days;
   assert.deepEqual(days, [
-    { date: '2026-11-01', energy: 1800, carb: 200, protein: 90, fat: 60, energy_goal: 2000, 'nutrient.sugar': 40 },
+    { date: '2026-11-01', energy: 1800, carb: 200, protein: 90, fat: 60, 'nutrient.sugar': 40 },
     { date: '2026-11-02', 'nutrient.sugar': 5 },
   ]);
 });
@@ -347,7 +333,7 @@ test('update_user_body_value changes blood pressure with systolic and diastolic'
 
   assert.equal(requests[0].method, 'PUT');
   assert.deepEqual(requests[0].body, { systolic: 118, diastolic: 76 });
-  assert.match(text, /118\/76/);
+  assert.deepEqual(JSON.parse(text), { ok: true });
 });
 
 test('add_user_body_value logs blood pressure with systolic and diastolic', async () => {

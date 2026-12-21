@@ -1,11 +1,12 @@
+import * as z from 'zod';
+import { project, outputSchema } from './output.js';
 import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/server';
-import { randomUUID } from "node:crypto";
+import { randomUUID } from 'node:crypto';
 
 import {
   GetFoodEntriesInputSchema,
   GetDailySummaryInputSchema,
-  GetUserInfoInputSchema,
   GetUserWeightInputSchema,
   GetUserWeightHistoryInputSchema,
   GetWaterIntakeInputSchema,
@@ -57,10 +58,6 @@ import {
   AddUserFavoriteRecipeInputSchema,
   RemoveUserFavoriteProductInputSchema,
   RemoveUserFavoriteRecipeInputSchema,
-  SearchProductsOutputSchema,
-  GetProductOutputSchema,
-  GetUserGoalsOutputSchema,
-  GetUserDailySummaryOutputSchema,
   type GetFoodEntriesInput,
   type GetDailySummaryInput,
   type GetWaterIntakeInput,
@@ -150,7 +147,8 @@ async function inBatches<T>(ids: string[], load: (id: string) => Promise<T>): Pr
   return results;
 }
 
-const productName = (product: YazioProduct) => (product.producer ? `${product.name} (${product.producer})` : product.name);
+const productName = (product: YazioProduct) =>
+  product.producer ? `${product.name} (${product.producer})` : product.name;
 
 const BASIC_NUTRIENTS = ['energy.energy', 'nutrient.carb', 'nutrient.protein', 'nutrient.fat'] as const;
 
@@ -166,52 +164,94 @@ function basicNutrients(perUnit: Record<string, unknown>, amount: number): Recor
 
 type ConsumedEntryLike = { product_id?: unknown; amount?: unknown; recipe_id?: unknown; portion_count?: unknown };
 
-export function createServer(client: YazioApi): McpServer {
-  return new YazioMcpServer(client).createServer();
+export interface AccessPolicy {
+  enabledTools?: readonly string[];
+  confirm?: (operation: string, args: unknown) => Promise<boolean>;
+}
+
+export function createServer(client: YazioApi, policy: AccessPolicy = {}): McpServer {
+  return new YazioMcpServer(client, policy).createServer();
+}
+
+// SDK validation and lookup errors can echo arbitrary names, URIs or arguments.
+class SafeServer extends McpServer {
+  override connect(transport: Parameters<McpServer['connect']>[0]) {
+    const send = transport.send.bind(transport);
+    transport.send = (message, options) => {
+      if ('error' in message)
+        message = { jsonrpc: '2.0', id: message.id, error: { code: message.error.code, message: 'REQUEST_FAILED' } };
+      if ('result' in message && message.result.isError) {
+        message = {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { isError: true, content: [{ type: 'text', text: 'OPERATION_FAILED' }] },
+        };
+      }
+      return send(message, options);
+    };
+    return super.connect(transport);
+  }
 }
 
 class YazioMcpServer {
-  constructor(private readonly client: YazioApi) {}
+  constructor(
+    private readonly client: YazioApi,
+    private readonly policy: AccessPolicy
+  ) {
+    client.http.restrictToMcp();
+  }
+
+  private allowed(...operations: string[]) {
+    return operations.every((name) => this.policy.enabledTools?.includes(name) ?? true);
+  }
 
   createServer(): McpServer {
-    const server = new McpServer(
+    const server = new SafeServer(
       {
         name: 'yazio-mcp',
         version,
         title: 'Yazio',
-        description: "Log and read the signed-in user's Yazio diary: food, calories, water, weight, body values and exercise (unofficial)",
-        websiteUrl: 'https://github.com/fliptheweb/yazio-mcp',
+        description:
+          "Log and read the signed-in user's Yazio diary: food, calories, water, weight, body values and exercise (unofficial)",
       },
-      { instructions: SERVER_INSTRUCTIONS },
+      { instructions: this.policy.enabledTools ? 'Use only the listed operations.' : SERVER_INSTRUCTIONS }
     );
     this.setupToolHandlers(server);
     this.setupResourceHandlers(server);
     this.setupPromptHandlers(server);
+    // Keep an explicit empty list discoverable even when nothing was registered.
+    if (!server.server.getCapabilities().tools) {
+      server.server.registerCapabilities({ tools: {} });
+      server.server.setRequestHandler('tools/list', () => ({ tools: [] }));
+    }
     return server;
   }
 
   private setupToolHandlers(server: McpServer): void {
-    server.registerTool(
-      'get_user',
-      {
-        title: 'Get User Profile',
-        description: 'Get Yazio user profile information',
-        inputSchema: GetUserInfoInputSchema,
-        annotations: {
-          readOnlyHint: true,
-          idempotentHint: true,
-        },
-      },
-      async () => {
-        return await this.getUser();
-      }
-    );
+    const register = <T>(
+      name: string,
+      config: { title: string; description: string; inputSchema: z.ZodType<T>; annotations: Record<string, boolean> },
+      run: (args: T) => Promise<unknown>
+    ) => {
+      if (!this.allowed(name)) return;
+      server.registerTool(name, { ...config, outputSchema: outputSchema(name) }, async (args) => {
+        try {
+          if (!this.allowed(name)) throw Error('DENIED');
+          if (!config.annotations.readOnlyHint && (await this.policy.confirm?.(name, structuredClone(args))) !== true)
+            throw Error('DENIED');
+          return project(name, await run(args as T), this.client);
+        } catch {
+          return { isError: true, content: [{ type: 'text' as const, text: 'OPERATION_FAILED' }] };
+        }
+      });
+    };
 
-    server.registerTool(
+    register(
       'get_user_consumed_items',
       {
         title: 'Get Consumed Items',
-        description: 'Get food entries for a specific date. Products and recipe portions come with their name and the energy (kcal), carbs, protein and fat (g) of the eaten amount in nutrients; quick entries (simple_products) have their own name and nutrients.',
+        description:
+          'Get food entries for a specific date. Products and recipe portions come with their name and the energy (kcal), carbs, protein and fat (g) of the eaten amount in nutrients; quick entries (simple_products) have their own name and nutrients.',
         inputSchema: GetFoodEntriesInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -223,7 +263,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_dietary_preferences',
       {
         title: 'Get Dietary Preferences',
@@ -239,7 +279,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_exercises',
       {
         title: 'Get Exercises',
@@ -255,13 +295,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_goals',
       {
         title: 'Get Goals',
         description: "Get the user's daily nutrition and fitness goals, including their own adjustments",
         inputSchema: GetUserGoalsInputSchema,
-        outputSchema: GetUserGoalsOutputSchema,
         annotations: {
           readOnlyHint: true,
           idempotentHint: true,
@@ -272,7 +311,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_consumed_items_latest',
       {
         title: 'Get Recently Consumed Items',
@@ -288,11 +327,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'set_user_goals',
       {
         title: 'Set Goals',
-        description: "Change some of the user's daily goals (energy, macros, steps, target weight, water) from a date on. Goals you leave out keep their value.",
+        description:
+          "Change some of the user's daily goals (energy, macros, steps, target weight, water) from a date on. Goals you leave out keep their value.",
         inputSchema: SetUserGoalsInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -305,11 +345,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_fastings',
       {
         title: 'Get Fastings',
-        description: "Get the user's intermittent fasting: the active countdown (the fasting timer) and the completed fasting periods",
+        description:
+          "Get the user's intermittent fasting: the active countdown (the fasting timer) and the completed fasting periods",
         inputSchema: GetUserFastingsInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -321,7 +362,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_streak',
       {
         title: 'Get Streak',
@@ -337,7 +378,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_settings',
       {
         title: 'Get Settings',
@@ -353,7 +394,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_suggested_products',
       {
         title: 'Get Suggested Products',
@@ -370,7 +411,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_water_intake',
       {
         title: 'Get Water Intake',
@@ -386,11 +427,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_weight',
       {
         title: 'Get Weight',
-        description: 'Get the last weight entry up to a date. Use get_user_weight_history for all entries in a date range.',
+        description:
+          'Get the last weight entry up to a date. Use get_user_weight_history for all entries in a date range.',
         inputSchema: GetUserWeightInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -402,11 +444,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_weight_history',
       {
         title: 'Get Weight History',
-        description: 'Get all weight entries between two dates in one call, e.g. for trends. A day can have several entries at different times.',
+        description:
+          'Get all weight entries between two dates in one call, e.g. for trends. A day can have several entries at different times.',
         inputSchema: GetUserWeightHistoryInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -418,13 +461,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_daily_summary',
       {
         title: 'Get Daily Summary',
         description: 'Get daily nutrition summary for a specific date',
         inputSchema: GetDailySummaryInputSchema,
-        outputSchema: GetUserDailySummaryOutputSchema,
         annotations: {
           readOnlyHint: true,
           idempotentHint: true,
@@ -435,14 +477,13 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'search_products',
       {
         title: 'Search Food Products',
-        description: 'Search for food products in Yazio database. You can optionally specify user\'s sex, country and locale of the products to search for.',
+        description:
+          "Search for food products in Yazio database. You can optionally specify user's sex, country and locale of the products to search for.",
         inputSchema: SearchProductsInputSchema,
-        outputSchema: SearchProductsOutputSchema,
-        // outputSchema: SearchProductsOutputSchema,
         annotations: {
           readOnlyHint: true,
           idempotentHint: true,
@@ -454,13 +495,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_product',
       {
         title: 'Get Product Details',
         description: 'Get detailed information about a specific product by ID',
         inputSchema: GetProductInputSchema,
-        outputSchema: GetProductOutputSchema,
         annotations: {
           readOnlyHint: true,
           idempotentHint: true,
@@ -472,11 +512,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_recipe',
       {
         title: 'Get Recipe',
-        description: 'Get a recipe by ID with its ingredients, portion count and nutrients per portion. Use it to resolve recipe_id of recipe portions in get_user_consumed_items.',
+        description:
+          'Get a recipe by ID with its ingredients, portion count and nutrients per portion. Use it to resolve recipe_id of recipe portions in get_user_consumed_items.',
         inputSchema: GetRecipeInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -488,11 +529,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'search_recipes',
       {
         title: 'Search Recipes',
-        description: 'Search Yazio recipes by name or ingredient. Returns each recipe with its ID, ingredients, portion count and nutrients per portion, for add_user_consumed_recipe or add_user_favorite_recipe.',
+        description:
+          'Search Yazio recipes by name or ingredient. Returns each recipe with its ID, ingredients, portion count and nutrients per portion, for add_user_consumed_recipe or add_user_favorite_recipe.',
         inputSchema: SearchRecipesInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -505,7 +547,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_recipes',
       {
         title: 'Get User Recipes',
@@ -521,11 +563,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_recipe',
       {
         title: 'Delete Recipe',
-        description: "Permanently delete one of the user's own recipes. It can't be restored, so confirm with the user first.",
+        description:
+          "Permanently delete one of the user's own recipes. It can't be restored, so confirm with the user first.",
         inputSchema: DeleteUserRecipeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -538,11 +581,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_consumed_item',
       {
         title: 'Add Consumed Item',
-        description: 'Add a food item to user consumption log. Pass date with time ("YYYY-MM-DD HH:mm:ss") to keep the time of the entry; date only (YYYY-MM-DD) logs it at 00:00. Returns the entry ID for remove_user_consumed_item.',
+        description:
+          'Add a food item to user consumption log. Pass date with time ("YYYY-MM-DD HH:mm:ss") to keep the time of the entry; date only (YYYY-MM-DD) logs it at 00:00. Returns the entry ID for remove_user_consumed_item.',
         inputSchema: AddConsumedItemInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -555,11 +599,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'update_user_consumed_item',
       {
         title: 'Update Consumed Item',
-        description: 'Change the amount, serving or meal of a diary entry in place; the entry keeps its ID. Works for products (amount) and recipe portions (portion_count). It cannot change the date or time, or a quick entry: for those, remove the entry and add it again.',
+        description:
+          'Change the amount, serving or meal of a diary entry in place; the entry keeps its ID. Works for products (amount) and recipe portions (portion_count). It cannot change the date or time, or a quick entry: for those, remove the entry and add it again.',
         inputSchema: UpdateConsumedItemInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -572,7 +617,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'remove_user_consumed_item',
       {
         title: 'Remove Consumed Item',
@@ -589,11 +634,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_water_intake',
       {
         title: 'Add Water Intake',
-        description: 'Log water intake at a date and time ("YYYY-MM-DD HH:mm:ss"). Pass add_ml (the amount drunk): the server reads the current daily total and adds to it. To correct the day\'s total, pass water_intake as the corrected absolute total in ml.',
+        description:
+          'Log water intake at a date and time ("YYYY-MM-DD HH:mm:ss"). Pass add_ml (the amount drunk): the server reads the current daily total and adds to it. To correct the day\'s total, pass water_intake as the corrected absolute total in ml.',
         inputSchema: AddWaterIntakeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -606,11 +652,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'create_product',
       {
         title: 'Create Product',
-        description: 'Create a custom product (e.g. a restaurant dish or a brand missing in search) from label values per 100 g/ml. Returns its product_id for add_user_consumed_item. Search first: creating duplicates clutters the database.',
+        description:
+          'Create a custom product (e.g. a restaurant dish or a brand missing in search) from label values per 100 g/ml. Returns its product_id for add_user_consumed_item. Search first: creating duplicates clutters the database.',
         inputSchema: CreateProductInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -623,11 +670,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_quick_entry',
       {
         title: 'Add Quick Entry',
-        description: 'Log a one-off diary entry with a name and total nutrition of the eaten amount (Yazio "quick add"), without creating a product. Yazio keeps only energy, protein, fat and carbs of a quick entry; for other nutrients, use create_product. Shows up in get_user_consumed_items as simple_products and is removed with remove_user_consumed_item.',
+        description:
+          'Log a one-off diary entry with a name and total nutrition of the eaten amount (Yazio "quick add"), without creating a product. Yazio keeps only energy, protein, fat and carbs of a quick entry; for other nutrients, use create_product. Shows up in get_user_consumed_items as simple_products and is removed with remove_user_consumed_item.',
         inputSchema: AddQuickEntryInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -640,11 +688,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_consumed_recipe',
       {
         title: 'Add Recipe Portion',
-        description: 'Log portions of a recipe to the diary. Shows up in get_user_consumed_items as recipe_portions. Use get_recipe for the nutrients per portion.',
+        description:
+          'Log portions of a recipe to the diary. Shows up in get_user_consumed_items as recipe_portions. Use get_recipe for the nutrients per portion.',
         inputSchema: AddConsumedRecipeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -657,11 +706,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'create_user_recipe',
       {
         title: 'Create Recipe',
-        description: 'Create a recipe from products and their amounts in the whole recipe. The nutrients per portion are calculated from the products. Returns the recipe ID for add_user_consumed_recipe.',
+        description:
+          'Create a recipe from products and their amounts in the whole recipe. The nutrients per portion are calculated from the products. Returns the recipe ID for add_user_consumed_recipe.',
         inputSchema: CreateUserRecipeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -674,7 +724,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_note',
       {
         title: 'Get Note',
@@ -690,11 +740,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'set_user_note',
       {
         title: 'Set Note',
-        description: "Set the user's diary note and/or feeling tags for a date. Fields you leave out keep their current value; the note text replaces the old text, so include it to append. Yazio has no delete: to clear the day, pass note: null and tags: [].",
+        description:
+          "Set the user's diary note and/or feeling tags for a date. Fields you leave out keep their current value; the note text replaces the old text, so include it to append. Yazio has no delete: to clear the day, pass note: null and tags: [].",
         inputSchema: SetUserNoteInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -707,7 +758,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_meals',
       {
         title: 'Get Saved Meals',
@@ -723,11 +774,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'create_user_meal',
       {
         title: 'Create Saved Meal',
-        description: 'Save a set of products as a meal to log it again later with add_user_consumed_meal. Returns the meal ID.',
+        description:
+          'Save a set of products as a meal to log it again later with add_user_consumed_meal. Returns the meal ID.',
         inputSchema: CreateUserMealInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -740,11 +792,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_meal',
       {
         title: 'Delete Saved Meal',
-        description: "Permanently delete one of the user's saved meals. Diary entries logged from it stay. It can't be restored, so confirm with the user first.",
+        description:
+          "Permanently delete one of the user's saved meals. Diary entries logged from it stay. It can't be restored, so confirm with the user first.",
         inputSchema: DeleteUserMealInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -757,11 +810,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_consumed_meal',
       {
         title: 'Add Saved Meal',
-        description: 'Log all items of a saved meal to the diary. Each item shows up in get_user_consumed_items as a separate entry. Returns the entry IDs for remove_user_consumed_item.',
+        description:
+          'Log all items of a saved meal to the diary. Each item shows up in get_user_consumed_items as a separate entry. Returns the entry IDs for remove_user_consumed_item.',
         inputSchema: AddConsumedMealInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -774,7 +828,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_weight',
       {
         title: 'Add Weight',
@@ -791,7 +845,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_weight',
       {
         title: 'Delete Weight',
@@ -808,11 +862,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_body_values',
       {
         title: 'Get Body Values',
-        description: 'Get every body value of a day, by type: weight in kg, body fat and muscle in %, blood glucose in mg/dL, circumferences in cm, blood pressure (systolic, diastolic) in mmHg. Always metric, whatever units the app shows.',
+        description:
+          'Get every body value of a day, by type: weight in kg, body fat and muscle in %, blood glucose in mg/dL, circumferences in cm, blood pressure (systolic, diastolic) in mmHg. Always metric, whatever units the app shows.',
         inputSchema: GetUserBodyValuesInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -825,11 +880,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_body_value_history',
       {
         title: 'Get Body Value History',
-        description: 'Get every entry of one body value type between two dates in one call, newest first, e.g. for body fat or waist trends. Always metric.',
+        description:
+          'Get every entry of one body value type between two dates in one call, newest first, e.g. for body fat or waist trends. Always metric.',
         inputSchema: GetUserBodyValueHistoryInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -841,11 +897,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_body_value',
       {
         title: 'Add Body Value',
-        description: 'Log a body fat or muscle percentage, a blood glucose level, a circumference or a blood pressure (systolic and diastolic instead of value). Convert to the metric unit first: Yazio stores metric whatever units the app shows. For weight use add_user_weight. Returns the entry ID for delete_user_body_value.',
+        description:
+          'Log a body fat or muscle percentage, a blood glucose level, a circumference or a blood pressure (systolic and diastolic instead of value). Convert to the metric unit first: Yazio stores metric whatever units the app shows. For weight use add_user_weight. Returns the entry ID for delete_user_body_value.',
         inputSchema: AddUserBodyValueInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -858,7 +915,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_body_value',
       {
         title: 'Delete Body Value',
@@ -875,11 +932,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_exercise',
       {
         title: 'Add Exercise',
-        description: 'Log an exercise: a Yazio training (e.g. running) or, with custom: true, an exercise with any name. Pass the burned energy, because Yazio does not calculate it. Returns the entry ID.',
+        description:
+          'Log an exercise: a Yazio training (e.g. running) or, with custom: true, an exercise with any name. Pass the burned energy, because Yazio does not calculate it. Returns the entry ID.',
         inputSchema: AddUserExerciseInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -892,7 +950,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_exercise',
       {
         title: 'Delete Exercise',
@@ -909,11 +967,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'update_user_recipe',
       {
         title: 'Update Recipe',
-        description: "Replace one of the user's own recipes: name, portions, ingredients and instructions. Pass the whole recipe, as for create_user_recipe; the nutrients per portion are recalculated from the products.",
+        description:
+          "Replace one of the user's own recipes: name, portions, ingredients and instructions. Pass the whole recipe, as for create_user_recipe; the nutrients per portion are recalculated from the products.",
         inputSchema: UpdateUserRecipeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -926,11 +985,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'update_user_body_value',
       {
         title: 'Update Body Value',
-        description: 'Change the value of a weight or other body value entry by its ID. Values are metric: kg, %, mg/dL or cm; blood pressure takes systolic and diastolic in mmHg instead of value.',
+        description:
+          'Change the value of a weight or other body value entry by its ID. Values are metric: kg, %, mg/dL or cm; blood pressure takes systolic and diastolic in mmHg instead of value.',
         inputSchema: UpdateUserBodyValueInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -943,11 +1003,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'set_user_activity',
       {
         title: 'Set Activity',
-        description: "Set the day's total step count and/or energy burned by activity (kcal), as a step counter would. It replaces the day's values; a value left out keeps its current value. For a workout use add_user_exercise.",
+        description:
+          "Set the day's total step count and/or energy burned by activity (kcal), as a step counter would. It replaces the day's values; a value left out keeps its current value. For a workout use add_user_exercise.",
         inputSchema: SetUserActivityInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -960,11 +1021,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_daily_nutrients',
       {
         title: 'Get Daily Nutrients',
-        description: 'Get the energy (kcal), carb, protein and fat totals and the energy goal for each day of a date range, in one request, plus any nutrients asked for. Use it for weekly or monthly overviews.',
+        description:
+          'Get the energy (kcal), carb, protein and fat totals for each day of a date range, in one request, plus any nutrients asked for. Use it for weekly or monthly overviews.',
         inputSchema: GetUserDailyNutrientsInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -976,7 +1038,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_products',
       {
         title: 'Get User Products',
@@ -992,11 +1054,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'delete_user_product',
       {
         title: 'Delete Product',
-        description: "Permanently delete one of the user's own products. It can't be restored, so confirm with the user first.",
+        description:
+          "Permanently delete one of the user's own products. It can't be restored, so confirm with the user first.",
         inputSchema: DeleteUserProductInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -1009,11 +1072,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'get_user_favorites',
       {
         title: 'Get Favorites',
-        description: "Get the user's favorite products (with their name and the amount and serving they were favorited with) and favorite recipes (with their name and the portion count).",
+        description:
+          "Get the user's favorite products (with their name and the amount and serving they were favorited with) and favorite recipes (with their name and the portion count).",
         inputSchema: GetUserFavoritesInputSchema,
         annotations: {
           readOnlyHint: true,
@@ -1025,11 +1089,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_favorite_product',
       {
         title: 'Add Favorite Product',
-        description: "Add a product to the user's favorites, with the amount (and optionally serving) it is usually eaten in.",
+        description:
+          "Add a product to the user's favorites, with the amount (and optionally serving) it is usually eaten in.",
         inputSchema: AddUserFavoriteProductInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -1042,7 +1107,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'add_user_favorite_recipe',
       {
         title: 'Add Favorite Recipe',
@@ -1059,7 +1124,7 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'remove_user_favorite_product',
       {
         title: 'Remove Favorite Product',
@@ -1076,11 +1141,12 @@ class YazioMcpServer {
       }
     );
 
-    server.registerTool(
+    register(
       'remove_user_favorite_recipe',
       {
         title: 'Remove Favorite Recipe',
-        description: "Remove a recipe from the user's favorites by the favorite's own id from get_user_favorites (not the recipe_id).",
+        description:
+          "Remove a recipe from the user's favorites by the favorite's own id from get_user_favorites (not the recipe_id).",
         inputSchema: RemoveUserFavoriteRecipeInputSchema,
         annotations: {
           readOnlyHint: false,
@@ -1101,45 +1167,57 @@ class YazioMcpServer {
       uri: string,
       title: string,
       description: string,
-      read: (client: YazioApi) => Promise<unknown>,
+      read: (client: YazioApi) => Promise<unknown>
     ) => {
-      server.registerResource(name, uri, { title, description, mimeType: 'application/json' }, async (url) => {
-        const data = await read(this.client);
-        return { contents: [{ uri: url.href, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }] };
+      const operation = 'get_' + name;
+      if (!this.allowed(operation)) return;
+      server.registerResource(name, uri, { title, description, mimeType: 'application/json' }, async () => {
+        try {
+          if (!this.allowed(operation)) throw Error('DENIED');
+          const result = project(operation, await read(this.client), this.client);
+          return { contents: [{ uri, mimeType: 'application/json', text: result.content[0].text }] };
+        } catch {
+          throw Error('OPERATION_FAILED');
+        }
       });
     };
 
-    jsonResource('user_profile', 'yazio://user/profile', 'Yazio Profile', "The user's Yazio profile", (client) => client.getUser());
-    jsonResource('user_goals', 'yazio://user/goals', 'Yazio Goals', "The user's daily nutrition and fitness goals", (client) =>
-      client.getGoals(),
+    jsonResource(
+      'user_goals',
+      'yazio://user/goals',
+      'Yazio Goals',
+      "The user's daily nutrition and fitness goals",
+      (client) => client.getGoals()
     );
     jsonResource('user_settings', 'yazio://user/settings', 'Yazio Settings', "The user's app settings", (client) =>
-      client.getSettings(),
+      client.getSettings()
     );
     jsonResource(
       'user_dietary_preferences',
       'yazio://user/dietary-preferences',
       'Yazio Dietary Preferences',
       "The user's dietary preferences and restrictions",
-      (client) => client.getDietaryPreferences(),
+      (client) => client.getDietaryPreferences()
     );
   }
 
   private setupPromptHandlers(server: McpServer): void {
-    server.registerPrompt(
-      'add_food_item',
-      {
-        title: 'Add Food Item to Log',
-        description: 'Guide for adding a food item to the user\'s consumption log',
-      },
-      async () => {
-        return {
-          messages: [
-            {
-              role: 'user',
-              content: {
-                type: 'text',
-                text: `To add a food item to the user's consumption log, follow these steps:
+    if (this.allowed('search_products', 'get_product', 'add_user_consumed_item'))
+      server.registerPrompt(
+        'add_food_item',
+        {
+          title: 'Add Food Item to Log',
+          description: "Guide for adding a food item to the user's consumption log",
+        },
+        async () => {
+          if (!this.allowed('search_products', 'get_product', 'add_user_consumed_item')) throw Error('DENIED');
+          return {
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: `To add a food item to the user's consumption log, follow these steps:
 
 1. **Search for the product**: Use the \`search_products\` tool with a query string (e.g., "chicken breast", "apple", "pasta"), optionally specifying user's sex, country and locale of the products to search for. This will return a list of matching products with their IDs and short information about the product and serving.
 
@@ -1170,28 +1248,30 @@ Example:
   1. "I ate 2 apples" - serving type "piece" which has 100g amount (from product details) + serving quantity 2 + amount 200g
   2. "I ate 200g of chicken breast" - amount 200g
 - Always provide amount in base units (g or ml), not in servings.
-`
-              }
-            }
-          ]
-        };
-      }
-    );
+`,
+                },
+              },
+            ],
+          };
+        }
+      );
 
-    server.registerPrompt(
-      'remove_food_item',
-      {
-        title: 'Remove Food Item from Log',
-        description: 'Guide for removing a food item from the user\'s consumption log',
-      },
-      async () => {
-        return {
-          messages: [
-            {
-              role: 'user',
-              content: {
-                type: 'text',
-                text: `To remove a food item from the user's consumption log, follow these steps:
+    if (this.allowed('get_user_consumed_items', 'remove_user_consumed_item'))
+      server.registerPrompt(
+        'remove_food_item',
+        {
+          title: 'Remove Food Item from Log',
+          description: "Guide for removing a food item from the user's consumption log",
+        },
+        async () => {
+          if (!this.allowed('get_user_consumed_items', 'remove_user_consumed_item')) throw Error('DENIED');
+          return {
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: `To remove a food item from the user's consumption log, follow these steps:
 
 1. **Get consumed items**: Use the \`get_user_consumed_items\` tool with the \`date\` parameter (in YYYY-MM-DD format) to retrieve all food entries for that date.
 
@@ -1210,28 +1290,30 @@ Example:
 - You must first retrieve the consumed items to get the item ID
 - The \`itemId\` is different from \`product_id\` - use the \`id\` field from the consumed item
 - The date should be in ISO format (YYYY-MM-DD)
-- If multiple items match the description, you may need to ask the user to clarify which specific item to remove`
-              }
-            }
-          ]
-        };
-      }
-    );
+- If multiple items match the description, you may need to ask the user to clarify which specific item to remove`,
+                },
+              },
+            ],
+          };
+        }
+      );
 
-    server.registerPrompt(
-      'add_water_intake',
-      {
-        title: 'Add Water Intake to Log',
-        description: 'Guide for adding water intake entries to the user\'s log',
-      },
-      async () => {
-        return {
-          messages: [
-            {
-              role: 'user',
-              content: {
-                type: 'text',
-                text: `To add water intake to the user's log, call \`add_user_water_intake\` with:
+    if (this.allowed('add_user_water_intake'))
+      server.registerPrompt(
+        'add_water_intake',
+        {
+          title: 'Add Water Intake to Log',
+          description: "Guide for adding water intake entries to the user's log",
+        },
+        async () => {
+          if (!this.allowed('add_user_water_intake')) throw Error('DENIED');
+          return {
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: `To add water intake to the user's log, call \`add_user_water_intake\` with:
 - \`date\`: date and time as "YYYY-MM-DD HH:mm:ss" (e.g. "2025-12-18 12:00:00")
 - \`add_ml\`: the amount drunk, in ml
 
@@ -1239,419 +1321,185 @@ The server reads the day's current total and adds \`add_ml\` to it, so there is 
 
 To correct the day's total, e.g. after a wrong entry, pass \`water_intake\` with the corrected absolute total in ml (0 is allowed) instead of \`add_ml\`. Provide one of the two, not both.
 
-**Example**: the user says "I drank 250ml of water" → \`{ date: "2025-12-18 12:00:00", add_ml: 250 }\`. If the day's total was 500 ml, it becomes 750 ml.`
-              }
-            }
-          ]
-        };
-      }
-    );
+**Example**: the user says "I drank 250ml of water" → \`{ date: "2025-12-18 12:00:00", add_ml: 250 }\`. If the day's total was 500 ml, it becomes 750 ml.`,
+                },
+              },
+            ],
+          };
+        }
+      );
   }
 
   private async getUserConsumedItems(args: GetFoodEntriesInput) {
     const client = this.client;
 
-    try {
-      const items = await client.getConsumedItems(args.date);
-      const [products, recipe_portions] = await Promise.all([this.withNames(items.products), this.withNames(items.recipe_portions)]);
-      const foodEntries = { ...items, products, recipe_portions };
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Food entries for ${args.date}:\n\n${JSON.stringify(foodEntries, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get food entries: ${error}`);
-    }
-  }
-
-  private async getUser() {
-    const client = this.client;
-
-    try {
-      const userInfo = await client.getUser();
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User info:\n\n${JSON.stringify(userInfo, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user info: ${error}`);
-    }
+    const items = await client.getConsumedItems(args.date);
+    const [products, recipe_portions] = await Promise.all([
+      this.withNames(items.products),
+      this.withNames(items.recipe_portions),
+    ]);
+    const foodEntries = { ...items, products, recipe_portions };
+    return foodEntries;
   }
 
   private async getUserDailySummary(args: GetDailySummaryInput) {
     const client = this.client;
 
-    try {
-      const summary = await client.getDailySummary(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Daily summary for ${args.date}:\n\n${JSON.stringify(summary, null, 2)}`,
-          },
-        ],
-        structuredContent: summary,
-      };
-    } catch (error) {
-      throw new Error(`Failed to get daily summary: ${error}`);
-    }
+    const summary = await client.getDailySummary(args.date);
+    return summary;
   }
 
   private async getUserWeight(args: GetUserWeightInput) {
     const client = this.client;
 
-    try {
-      const weight = await client.getLastWeight(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User weight data:\n\n${JSON.stringify(weight, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user weight: ${error}`);
-    }
+    const weight = await client.getLastWeight(args.date);
+    return { weight };
   }
 
   private async getUserWeightHistory(args: GetUserWeightHistoryInput) {
     const client = this.client;
 
-    try {
-      const entries = await client.getWeightHistory(args.start, args.end);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Weight entries (${entries.length}):\n\n${JSON.stringify(entries, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get weight history: ${error}`);
-    }
+    const entries = await client.getWeightHistory(args.start, args.end);
+    return { entries };
   }
 
   private async getUserWaterIntake(args: GetWaterIntakeInput) {
     const client = this.client;
 
-    try {
-      const waterIntake = await client.getWaterIntake(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Water intake for ${args.date}:\n\n${JSON.stringify(waterIntake, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get water intake: ${error}`);
-    }
+    const waterIntake = await client.getWaterIntake(args.date);
+    return waterIntake;
   }
 
   private async searchProducts(args: SearchProductsInput) {
     const client = this.client;
 
-    try {
-      // structuredContent has to be an object, so the list goes under `products`
-      const structuredContent = { products: await client.searchProducts(args) };
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Products:\n\n${JSON.stringify(structuredContent.products, null, 2)}`,
-          },
-        ],
-        structuredContent,
-      };
-    } catch (error) {
-      throw new Error(`Failed to search products: ${error}`);
-    }
+    // structuredContent has to be an object, so the list goes under `products`
+    const structuredContent = { products: await client.searchProducts(args) };
+    return structuredContent;
   }
 
   private async getProduct(args: GetProductInput) {
     const client = this.client;
 
-    try {
-      const product = await client.getProduct(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Product details for ID "${args.id}":\n\n${JSON.stringify(product, null, 2)}`,
-          },
-        ],
-        structuredContent: product,
-      };
-    } catch (error) {
-      throw new Error(`Failed to get product: ${error}`);
-    }
+    const product = await client.getProduct(args.id);
+    return product;
   }
 
   private async getRecipe(args: GetRecipeInput) {
     const client = this.client;
 
-    try {
-      const recipe = await client.getRecipe(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Recipe "${recipe.name}":\n\n${JSON.stringify(recipe, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get recipe: ${error}`);
-    }
+    const recipe = await client.getRecipe(args.id);
+    return recipe;
   }
 
   private async searchRecipes(args: SearchRecipesInput) {
-    try {
-      const ids = (await this.client.searchRecipes(args.query)).slice(0, args.limit ?? 5);
-      const recipes = (await inBatches(ids, (id) => this.client.getRecipe(id).catch(() => null))).filter(
-        (recipe) => recipe !== null
-      );
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Recipes (${recipes.length}):\n\n${JSON.stringify(recipes, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to search recipes: ${error}`);
-    }
+    const ids = (await this.client.searchRecipes(args.query)).slice(0, args.limit ?? 5);
+    const recipes = await inBatches(ids, (id) => this.client.getRecipe(id));
+    return { recipes };
   }
 
   private async getUserRecipes() {
     const client = this.client;
 
-    try {
-      // The API only lists IDs, so load each recipe
-      const ids = await client.getUserRecipeIds();
-      const recipes = await Promise.all(ids.map((id) => client.getRecipe(id)));
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User recipes (${recipes.length}):\n\n${JSON.stringify(recipes, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user recipes: ${error}`);
-    }
+    // The API only lists IDs, so load each recipe
+    const ids = await client.getUserRecipeIds();
+    const recipes = await Promise.all(ids.map((id) => client.getRecipe(id)));
+    return { recipes };
   }
 
   private async deleteUserRecipe(args: DeleteUserRecipeInput) {
     const client = this.client;
 
-    try {
-      await client.deleteUserRecipe(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted recipe with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete recipe: ${error}`);
-    }
+    await client.deleteUserRecipe(args.id);
+    return { ok: true };
   }
 
   private async getUserExercises(args: GetUserExercisesInput) {
     const client = this.client;
 
-    try {
-      const exercises = await client.getExercises(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User exercises:\n\n${JSON.stringify(exercises, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user exercises: ${error}`);
-    }
+    const exercises = await client.getExercises(args.date);
+    return exercises;
   }
 
   private async getUserSettings() {
     const client = this.client;
 
-    try {
-      const settings = await client.getSettings();
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User settings:\n\n${JSON.stringify(settings, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user settings: ${error}`);
-    }
+    const settings = await client.getSettings();
+    return settings;
   }
 
   private async getUserSuggestedProducts(args: GetUserSuggestedProductsInput) {
     const client = this.client;
 
-    try {
-      // The API doesn't support limiting, so apply it here
-      const suggestions = (await client.getSuggestedProducts(args.daytime ?? 'breakfast', args.date)).slice(0, args.limit);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Product suggestions:\n\n${JSON.stringify(suggestions, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get product suggestions: ${error}`);
-    }
+    // The API doesn't support limiting, so apply it here
+    const suggestions = (await client.getSuggestedProducts(args.daytime ?? 'breakfast', args.date)).slice(
+      0,
+      args.limit
+    );
+    return { suggestions };
   }
 
   private async addUserConsumedItem(args: AddConsumedItemInput) {
     const client = this.client;
 
-    try {
-      const { serving, serving_quantity, ...item } = args;
-      const id = randomUUID();
-      const product =
-        serving !== undefined && serving_quantity !== undefined
-          ? { ...item, id, serving, serving_quantity }
-          : { ...item, id, serving: null, serving_quantity: null };
-      await client.addConsumedItems({ products: [product] });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully added consumed item with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add consumed item: ${error}`);
-    }
+    const { serving, serving_quantity, ...item } = args;
+    const id = randomUUID();
+    const product =
+      serving !== undefined && serving_quantity !== undefined
+        ? { ...item, id, serving, serving_quantity }
+        : { ...item, id, serving: null, serving_quantity: null };
+    await client.addConsumedItems({ products: [product] });
+    return { id };
   }
 
   private async createProduct(args: CreateProductInput) {
     const client = this.client;
 
-    try {
-      // The API stores nutrients per 1 g/ml of the base unit, labels give them per 100
-      const per100: Record<string, number> = {
-        ...args.extra_nutrients_per_100,
-        'energy.energy': args.energy_per_100,
-        'nutrient.protein': args.protein_per_100,
-        'nutrient.fat': args.fat_per_100,
-        'nutrient.carb': args.carb_per_100,
-      };
-      const nutrients = Object.fromEntries(Object.entries(per100).map(([key, value]) => [key, value / 100]));
-      const id = randomUUID();
+    // The API stores nutrients per 1 g/ml of the base unit, labels give them per 100
+    const per100: Record<string, number> = {
+      ...args.extra_nutrients_per_100,
+      'energy.energy': args.energy_per_100,
+      'nutrient.protein': args.protein_per_100,
+      'nutrient.fat': args.fat_per_100,
+      'nutrient.carb': args.carb_per_100,
+    };
+    const nutrients = Object.fromEntries(Object.entries(per100).map(([key, value]) => [key, value / 100]));
+    const id = randomUUID();
 
-      await client.createProduct({
-        id,
-        name: args.name,
-        category: args.category,
-        base_unit: args.base_unit,
-        is_private: args.is_private,
-        nutrients,
-        servings: args.servings ?? [],
-        producer: args.producer ?? null,
-      });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully created product "${args.name}" with product_id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to create product: ${error}`);
-    }
+    await client.createProduct({
+      id,
+      name: args.name,
+      category: args.category,
+      base_unit: args.base_unit,
+      is_private: args.is_private,
+      nutrients,
+      servings: args.servings ?? [],
+      producer: args.producer ?? null,
+    });
+    return { id };
   }
 
   private async addQuickEntry(args: AddQuickEntryInput) {
     const client = this.client;
 
-    try {
-      const nutrients: Record<string, number> = { 'energy.energy': args.energy };
-      if (args.protein !== undefined) nutrients['nutrient.protein'] = args.protein;
-      if (args.fat !== undefined) nutrients['nutrient.fat'] = args.fat;
-      if (args.carb !== undefined) nutrients['nutrient.carb'] = args.carb;
-      const id = randomUUID();
+    const nutrients: Record<string, number> = { 'energy.energy': args.energy };
+    if (args.protein !== undefined) nutrients['nutrient.protein'] = args.protein;
+    if (args.fat !== undefined) nutrients['nutrient.fat'] = args.fat;
+    if (args.carb !== undefined) nutrients['nutrient.carb'] = args.carb;
+    const id = randomUUID();
 
-      await client.addConsumedItems({
-        simple_products: [{ id, date: args.date, daytime: args.daytime, name: args.name, nutrients }],
-      });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully added quick entry "${args.name}" with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add quick entry: ${error}`);
-    }
+    await client.addConsumedItems({
+      simple_products: [{ id, date: args.date, daytime: args.daytime, name: args.name, nutrients }],
+    });
+    return { id };
   }
 
   private async addUserConsumedRecipe(args: AddConsumedRecipeInput) {
     const client = this.client;
 
-    try {
-      const id = randomUUID();
-      await client.addConsumedItems({ recipe_portions: [{ ...args, id }] });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully added ${args.portion_count} portion(s) of recipe ${args.recipe_id} with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add recipe portion: ${error}`);
-    }
+    const id = randomUUID();
+    await client.addConsumedItems({ recipe_portions: [{ ...args, id }] });
+    return { id };
   }
 
   private async buildRecipe(id: string, args: CreateUserRecipeInput): Promise<CreateUserRecipeDto> {
@@ -1681,648 +1529,320 @@ To correct the day's total, e.g. after a wrong entry, pass \`water_intake\` with
   }
 
   private async createUserRecipe(args: CreateUserRecipeInput) {
-    try {
-      const recipe = await this.buildRecipe(randomUUID(), args);
-      await this.client.createUserRecipe(recipe);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully created recipe "${args.name}" with id: ${recipe.id}\n\nNutrients per portion:\n${JSON.stringify(recipe.nutrients, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to create recipe: ${error}`);
-    }
+    const recipe = await this.buildRecipe(randomUUID(), args);
+    await this.client.createUserRecipe(recipe);
+    return { id: recipe.id };
   }
 
   private async updateUserRecipe({ id, ...args }: UpdateUserRecipeInput) {
-    try {
-      const recipe = await this.buildRecipe(id, args);
-      await this.client.updateUserRecipe(recipe);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully updated recipe "${args.name}" with id: ${id}\n\nNutrients per portion:\n${JSON.stringify(recipe.nutrients, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to update recipe: ${error}`);
-    }
+    const recipe = await this.buildRecipe(id, args);
+    await this.client.updateUserRecipe(recipe);
+    return { ok: true };
   }
 
   private async getUserNote(args: GetUserNoteInput) {
     const client = this.client;
 
-    try {
-      const feeling = await client.getFeeling(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Note for ${args.date}:\n\n${JSON.stringify(feeling, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get note: ${error}`);
-    }
+    const feeling = await client.getFeeling(args.date);
+    return feeling;
   }
 
   private async setUserNote(args: SetUserNoteInput) {
     const client = this.client;
 
-    try {
-      // The API replaces the whole day, so keep what the caller left out
-      const current = await client.getFeeling(args.date);
-      const feeling = {
-        note: args.note === undefined ? current.note : args.note,
-        tags: args.tags ?? current.tags,
-      };
-      await client.setFeeling(args.date, feeling);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully set the note for ${args.date}:\n\n${JSON.stringify(feeling, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to set note: ${error}`);
-    }
+    // The API replaces the whole day, so keep what the caller left out
+    const current = await client.getFeeling(args.date);
+    const feeling = {
+      note: args.note === undefined ? current.note : args.note,
+      tags: args.tags ?? current.tags,
+    };
+    await client.setFeeling(args.date, feeling);
+    return { ok: true };
   }
 
   private async getUserMeals() {
     const client = this.client;
 
-    try {
-      const meals = await client.getMeals();
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Saved meals (${meals.length}):\n\n${JSON.stringify(meals, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get saved meals: ${error}`);
-    }
+    const meals = await client.getMeals();
+    return { meals };
   }
 
   private async createUserMeal(args: CreateUserMealInput) {
     const client = this.client;
 
-    try {
-      const id = randomUUID();
-      await client.createMeal({
-        id,
-        name: args.name,
-        products: args.products.map((item) => ({
-          product_id: item.product_id,
-          amount: item.amount,
-          serving: item.serving ?? null,
-          serving_quantity: item.serving_quantity ?? null,
-        })),
-        simple_products: [],
-        recipe_portions: [],
-      });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully created meal "${args.name}" with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to create meal: ${error}`);
-    }
+    const id = randomUUID();
+    await client.createMeal({
+      id,
+      name: args.name,
+      products: args.products.map((item) => ({
+        product_id: item.product_id,
+        amount: item.amount,
+        serving: item.serving ?? null,
+        serving_quantity: item.serving_quantity ?? null,
+      })),
+      simple_products: [],
+      recipe_portions: [],
+    });
+    return { id };
   }
 
   private async deleteUserMeal(args: DeleteUserMealInput) {
     const client = this.client;
 
-    try {
-      await client.deleteMeal(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted meal with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete meal: ${error}`);
-    }
+    await client.deleteMeal(args.id);
+    return { ok: true };
   }
 
   private async addUserConsumedMeal(args: AddConsumedMealInput) {
     const client = this.client;
 
-    try {
-      const meal = (await client.getMeals()).find((item) => item.id === args.meal_id);
-      if (!meal) throw new Error(`No saved meal with ID ${args.meal_id}`);
-      const { date, daytime } = args;
+    const meal = (await client.getMeals()).find((item) => item.id === args.meal_id);
+    if (!meal) throw new Error(`No saved meal with ID ${args.meal_id}`);
+    const { date, daytime } = args;
 
-      const entries = {
-        products: meal.products.map((item) =>
-          item.serving !== null && item.serving_quantity !== null
-            ? { id: randomUUID(), date, daytime, product_id: item.product_id, amount: item.amount, serving: item.serving, serving_quantity: item.serving_quantity }
-            : { id: randomUUID(), date, daytime, product_id: item.product_id, amount: item.amount, serving: null, serving_quantity: null },
-        ),
-        simple_products: meal.simple_products.map((item) => ({ id: randomUUID(), date, daytime, name: item.name, nutrients: item.nutrients })),
-        recipe_portions: meal.recipe_portions.map((item) => ({ id: randomUUID(), date, daytime, recipe_id: item.recipe_id, portion_count: item.portion_count })),
-      };
-      await client.addConsumedItems(entries);
-      const ids = [...entries.products, ...entries.simple_products, ...entries.recipe_portions].map((entry) => entry.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully logged meal "${meal.name}" (${ids.length} items) for ${daytime} with ids: ${ids.join(', ')}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to log meal: ${error}`);
-    }
+    const entries = {
+      products: meal.products.map((item) =>
+        item.serving !== null && item.serving_quantity !== null
+          ? {
+              id: randomUUID(),
+              date,
+              daytime,
+              product_id: item.product_id,
+              amount: item.amount,
+              serving: item.serving,
+              serving_quantity: item.serving_quantity,
+            }
+          : {
+              id: randomUUID(),
+              date,
+              daytime,
+              product_id: item.product_id,
+              amount: item.amount,
+              serving: null,
+              serving_quantity: null,
+            }
+      ),
+      simple_products: meal.simple_products.map((item) => ({
+        id: randomUUID(),
+        date,
+        daytime,
+        name: item.name,
+        nutrients: item.nutrients,
+      })),
+      recipe_portions: meal.recipe_portions.map((item) => ({
+        id: randomUUID(),
+        date,
+        daytime,
+        recipe_id: item.recipe_id,
+        portion_count: item.portion_count,
+      })),
+    };
+    await client.addConsumedItems(entries);
+    const ids = [...entries.products, ...entries.simple_products, ...entries.recipe_portions].map((entry) => entry.id);
+    return { ids };
   }
 
   private async addUserWeight(args: AddUserWeightInput) {
     const client = this.client;
 
-    try {
-      const id = randomUUID();
-      await client.addWeights([{ id, date: args.date, value: args.weight }]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully logged ${args.weight} kg with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add weight: ${error}`);
-    }
+    const id = randomUUID();
+    await client.addWeights([{ id, date: args.date, value: args.weight }]);
+    return { id };
   }
 
   private async deleteUserWeight(args: DeleteUserWeightInput) {
     const client = this.client;
 
-    try {
-      await client.deleteBodyValues([args.id]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted weight entry with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete weight: ${error}`);
-    }
+    await client.deleteBodyValues([args.id]);
+    return { ok: true };
   }
 
   private async getUserBodyValues(args: GetUserBodyValuesInput) {
     const client = this.client;
 
-    try {
-      const values = await client.getBodyValues(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Body values:\n\n${JSON.stringify(values, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get body values: ${error}`);
-    }
+    const values = await client.getBodyValues(args.date);
+    return values;
   }
 
   private async getUserBodyValueHistory(args: GetUserBodyValueHistoryInput) {
-    try {
-      const values = await this.client.getBodyValueHistory(args.type, args.start, args.end);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `${args.type} from ${args.start} (${values.length} entries):\n\n${JSON.stringify(values, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get body value history: ${error}`);
-    }
+    const values = await this.client.getBodyValueHistory(args.type, args.start, args.end);
+    return { entries: values };
   }
 
   private async addUserBodyValue(args: AddUserBodyValueInput) {
     const client = this.client;
 
-    try {
-      const id = randomUUID();
-      const { type, date, value, systolic, diastolic } = args;
-      if (type === 'bloodpressure') {
-        await client.addBodyValues(type, [{ id, date, systolic: systolic!, diastolic: diastolic! }]);
-      } else {
-        await client.addBodyValues(type, [{ id, date, value: value! }]);
-      }
-      const logged = type === 'bloodpressure' ? `${systolic}/${diastolic}` : value;
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully logged ${type} = ${logged} with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add body value: ${error}`);
+    const id = randomUUID();
+    const { type, date, value, systolic, diastolic } = args;
+    if (type === 'bloodpressure') {
+      await client.addBodyValues(type, [{ id, date, systolic: systolic!, diastolic: diastolic! }]);
+    } else {
+      await client.addBodyValues(type, [{ id, date, value: value! }]);
     }
+    return { id };
   }
 
   private async deleteUserBodyValue(args: DeleteUserBodyValueInput) {
     const client = this.client;
 
-    try {
-      await client.deleteBodyValues([args.id]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted body value entry with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete body value: ${error}`);
-    }
+    await client.deleteBodyValues([args.id]);
+    return { ok: true };
   }
 
   private async addUserExercise(args: AddUserExerciseInput) {
     const client = this.client;
 
-    try {
-      const id = randomUUID();
-      const { custom, ...exercise } = args;
-      await client.addExercises({ [custom ? 'custom_training' : 'training']: [{ ...exercise, id }] });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully logged ${args.name} (${args.duration} min, ${args.energy} kcal) with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add exercise: ${error}`);
-    }
+    const id = randomUUID();
+    const { custom, ...exercise } = args;
+    await client.addExercises({ [custom ? 'custom_training' : 'training']: [{ ...exercise, id }] });
+    return { id };
   }
 
   private async deleteUserExercise(args: DeleteUserExerciseInput) {
     const client = this.client;
 
-    try {
-      await client.deleteExercises([args.id]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted exercise with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete exercise: ${error}`);
-    }
+    await client.deleteExercises([args.id]);
+    return { ok: true };
   }
 
   private async updateUserBodyValue(args: UpdateUserBodyValueInput) {
-    try {
-      const { id, value, systolic, diastolic } = args;
-      await this.client.updateBodyValue(id, value !== undefined ? { value } : { systolic: systolic!, diastolic: diastolic! });
-      const updated = value ?? `${systolic}/${diastolic}`;
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully updated entry ${id} to ${updated}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to update body value: ${error}`);
-    }
+    const { id, value, systolic, diastolic } = args;
+    await this.client.updateBodyValue(
+      id,
+      value !== undefined ? { value } : { systolic: systolic!, diastolic: diastolic! }
+    );
+    return { ok: true };
   }
 
   private async setUserActivity(args: SetUserActivityInput) {
-    try {
-      await this.client.addActivity([{ date: `${args.date} 00:00:00`, steps: args.steps, energy: args.energy }]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully set activity for ${args.date}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to set activity: ${error}`);
-    }
+    await this.client.addActivity([{ date: `${args.date} 00:00:00`, steps: args.steps, energy: args.energy }]);
+    return { ok: true };
   }
 
   private async getUserDailyNutrients(args: GetUserDailyNutrientsInput) {
-    try {
-      const nutrients = args.nutrients ?? [];
-      const [totals, ...extras] = await Promise.all([
-        this.client.getDailyNutrients(args.start, args.end),
-        ...nutrients.map((nutrient) => this.client.getDailyNutrient(nutrient, args.start, args.end)),
-      ]);
-      const byDate = new Map<string, Record<string, unknown>>(totals.map((day) => [day.date, { ...day }]));
-      nutrients.forEach((nutrient, i) => {
-        for (const [date, value] of Object.entries(extras[i])) {
-          if (!byDate.has(date)) byDate.set(date, { date });
-          byDate.get(date)![nutrient] = value;
-        }
-      });
-      const days = [...byDate.values()].sort((a, b) => String(a.date).localeCompare(String(b.date)));
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Daily nutrients from ${args.start}:\n\n${JSON.stringify(days, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get daily nutrients: ${error}`);
-    }
+    const nutrients = args.nutrients ?? [];
+    const [totals, ...extras] = await Promise.all([
+      this.client.getDailyNutrients(args.start, args.end),
+      ...nutrients.map((nutrient) => this.client.getDailyNutrient(nutrient, args.start, args.end)),
+    ]);
+    const byDate = new Map<string, Record<string, unknown>>(
+      totals.map(({ date, energy, protein, fat, carb }) => [date, { date, energy, protein, fat, carb }])
+    );
+    nutrients.forEach((nutrient, i) => {
+      for (const [date, value] of Object.entries(extras[i])) {
+        if (!byDate.has(date)) byDate.set(date, { date });
+        byDate.get(date)![nutrient] = value;
+      }
+    });
+    const days = [...byDate.values()].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    return { days };
   }
 
   private async getUserProducts() {
-    try {
-      // The API only lists IDs, so load each product; a product has no id field of its own
-      const ids = await this.client.getUserProductIds();
-      const products = await inBatches(ids, async (id) => ({ id, ...(await this.client.getProduct(id)) }));
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User products (${products.length}):\n\n${JSON.stringify(products, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user products: ${error}`);
-    }
+    // The API only lists IDs, so load each product; a product has no id field of its own
+    const ids = await this.client.getUserProductIds();
+    const products = await inBatches(ids, async (id) => ({ ...(await this.client.getProduct(id)), id }));
+    return { products };
   }
 
   private async deleteUserProduct(args: DeleteUserProductInput) {
-    try {
-      await this.client.deleteUserProduct(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully deleted product with ID: ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to delete product: ${error}`);
-    }
+    await this.client.deleteUserProduct(args.id);
+    return { ok: true };
   }
 
   private async getUserFavorites() {
-    try {
-      const [products, recipes] = await Promise.all([this.client.getFavoriteProducts(), this.client.getFavoriteRecipes()]);
-      const productNames = await inBatches(products.map((item) => item.product_id), (id) =>
-        this.client
-          .getProduct(id)
-          .then(productName)
-          .catch(() => null),
-      );
-      const recipeNames = await inBatches(recipes.map((item) => item.recipe_id), (id) =>
-        this.client.getRecipe(id).then((recipe) => recipe.name).catch(() => null),
-      );
-      const favorites = {
-        products: products.map((item, i) => ({ name: productNames[i], ...item })),
-        recipes: recipes.map((item, i) => ({ name: recipeNames[i], ...item })),
-      };
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Favorites (${products.length} products, ${recipes.length} recipes):\n\n${JSON.stringify(favorites, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get favorites: ${error}`);
-    }
+    const [products, recipes] = await Promise.all([
+      this.client.getFavoriteProducts(),
+      this.client.getFavoriteRecipes(),
+    ]);
+    const productNames = await inBatches(
+      products.map((item) => item.product_id),
+      (id) => this.client.getProduct(id).then(productName)
+    );
+    const recipeNames = await inBatches(
+      recipes.map((item) => item.recipe_id),
+      (id) => this.client.getRecipe(id).then((recipe) => recipe.name)
+    );
+    const favorites = {
+      products: products.map((item, i) => ({ ...item, name: productNames[i] })),
+      recipes: recipes.map((item, i) => ({ ...item, name: recipeNames[i] })),
+    };
+    return favorites;
   }
 
   private async addUserFavoriteProduct(args: AddUserFavoriteProductInput) {
-    try {
-      const id = randomUUID();
-      await this.client.addFavoriteProduct({
-        id,
-        product_id: args.product_id,
-        amount: args.amount,
-        serving: args.serving ?? null,
-        serving_quantity: args.serving_quantity ?? null,
-      });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully added product ${args.product_id} to favorites with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add favorite product: ${error}`);
-    }
+    const id = randomUUID();
+    await this.client.addFavoriteProduct({
+      id,
+      product_id: args.product_id,
+      amount: args.amount,
+      serving: args.serving ?? null,
+      serving_quantity: args.serving_quantity ?? null,
+    });
+    return { id };
   }
 
   private async addUserFavoriteRecipe(args: AddUserFavoriteRecipeInput) {
-    try {
-      const id = randomUUID();
-      await this.client.addFavoriteRecipe({ id, recipe_id: args.recipe_id, portion_count: args.portion_count });
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully added recipe ${args.recipe_id} to favorites with id: ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add favorite recipe: ${error}`);
-    }
+    const id = randomUUID();
+    await this.client.addFavoriteRecipe({ id, recipe_id: args.recipe_id, portion_count: args.portion_count });
+    return { id };
   }
 
   private async removeUserFavoriteProduct(args: RemoveUserFavoriteProductInput) {
-    try {
-      await this.client.removeFavoriteProduct(args.product_id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully removed product ${args.product_id} from favorites`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to remove favorite product: ${error}`);
-    }
+    await this.client.removeFavoriteProduct(args.product_id);
+    return { ok: true };
   }
 
   private async removeUserFavoriteRecipe(args: RemoveUserFavoriteRecipeInput) {
-    try {
-      await this.client.removeFavoriteRecipe(args.id);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully removed favorite ${args.id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to remove favorite recipe: ${error}`);
-    }
+    await this.client.removeFavoriteRecipe(args.id);
+    return { ok: true };
   }
 
   private async updateUserConsumedItem(args: UpdateConsumedItemInput) {
-    try {
-      const { id, daytime, amount, serving, serving_quantity, portion_count } = args;
-      // PATCH keeps fields that are left out, so a new amount without a serving must clear the old one
-      const changes =
-        portion_count !== undefined
-          ? { daytime, portion_count }
-          : serving !== undefined && serving_quantity !== undefined
-            ? { daytime, amount: amount!, serving, serving_quantity }
-            : { daytime, amount: amount!, serving: null, serving_quantity: null };
-      await this.client.updateConsumedItem(id, changes);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully updated consumed item ${id}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to update consumed item: ${error}`);
-    }
+    const { id, daytime, amount, serving, serving_quantity, portion_count } = args;
+    // PATCH keeps fields that are left out, so a new amount without a serving must clear the old one
+    const changes =
+      portion_count !== undefined
+        ? { daytime, portion_count }
+        : serving !== undefined && serving_quantity !== undefined
+          ? { daytime, amount: amount!, serving, serving_quantity }
+          : { daytime, amount: amount!, serving: null, serving_quantity: null };
+    await this.client.updateConsumedItem(id, changes);
+    return { ok: true };
   }
 
   private async removeUserConsumedItem(args: RemoveConsumedItemInput) {
     const client = this.client;
 
-    try {
-      await client.removeConsumedItems([args.itemId]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully removed consumed item with ID: ${args.itemId}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to remove consumed item: ${error}`);
-    }
+    await client.removeConsumedItems([args.itemId]);
+    return { ok: true };
   }
 
   private async addUserWaterIntake(args: AddWaterIntakeInput) {
     const client = this.client;
 
-    try {
-      // Yazio stores the day's cumulative total, not single drinks
-      let total = args.water_intake;
-      if (args.add_ml !== undefined) {
-        const current = await client.getWaterIntake(args.date.slice(0, 10));
-        total = (current.water_intake ?? 0) + args.add_ml;
-      }
-      if (total === undefined) throw new Error('Provide either add_ml or water_intake');
-
-      await client.addWaterIntake([{ date: args.date, water_intake: total }]);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully logged water intake. New daily total: ${total} ml`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to add water intake: ${error}`);
+    // Yazio stores the day's cumulative total, not single drinks
+    let total = args.water_intake;
+    if (args.add_ml !== undefined) {
+      const current = await client.getWaterIntake(args.date.slice(0, 10));
+      total = (current.water_intake ?? 0) + args.add_ml;
     }
+    if (total === undefined) throw new Error('Provide either add_ml or water_intake');
+
+    await client.addWaterIntake([{ date: args.date, water_intake: total }]);
+    return { water_intake: total };
   }
 
   private async getUserDietaryPreferences() {
     const client = this.client;
 
-    try {
-      const preferences = await client.getDietaryPreferences();
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Dietary preferences:\n\n${JSON.stringify(preferences, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get dietary preferences: ${error}`);
-    }
+    const preferences = await client.getDietaryPreferences();
+    return preferences;
   }
 
   /**
    * Adds the name and the energy and macros of the eaten amount to each consumed product and recipe portion,
-   * so an entry reads as food rather than a bare product_id. An entry whose product or recipe cannot be read
-   * gets name: null. Other entries, and anything that is not a list, stay as they are.
+   * using one lookup per distinct identifier.
    */
   private async withNames<T>(entries: T): Promise<T> {
     if (!Array.isArray(entries)) return entries;
@@ -2332,8 +1852,8 @@ To correct the day's total, e.g. after a wrong entry, pass \`water_intake\` with
     const productIds = idsOf(items.map((item) => item.product_id));
     const recipeIds = idsOf(items.map((item) => item.recipe_id));
     const [loadedProducts, loadedRecipes] = await Promise.all([
-      inBatches(productIds, (id) => this.client.getProduct(id).catch(() => null)),
-      inBatches(recipeIds, (id) => this.client.getRecipe(id).catch(() => null)),
+      inBatches(productIds, (id) => this.client.getProduct(id)),
+      inBatches(recipeIds, (id) => this.client.getRecipe(id)),
     ]);
     const productById = new Map<unknown, YazioProduct | null>(productIds.map((id, i) => [id, loadedProducts[i]]));
     const recipeById = new Map<unknown, YazioRecipe | null>(recipeIds.map((id, i) => [id, loadedRecipes[i]]));
@@ -2341,104 +1861,50 @@ To correct the day's total, e.g. after a wrong entry, pass \`water_intake\` with
     return items.map((item) => {
       if (typeof item.product_id === 'string') {
         const product = productById.get(item.product_id);
-        if (!product) return { name: null, ...item };
+        if (!product) throw Error('INVALID_RESPONSE');
         const nutrients = typeof item.amount === 'number' ? basicNutrients(product.nutrients, item.amount) : undefined;
-        return { name: productName(product), ...item, nutrients };
+        return { ...item, name: productName(product), nutrients };
       }
       if (typeof item.recipe_id === 'string') {
         const recipe = recipeById.get(item.recipe_id);
-        if (!recipe) return { name: null, ...item };
+        if (!recipe) throw Error('INVALID_RESPONSE');
         // A recipe's nutrients are per portion
-        const nutrients = typeof item.portion_count === 'number' ? basicNutrients(recipe.nutrients, item.portion_count) : undefined;
-        return { name: recipe.name, ...item, nutrients };
+        const nutrients =
+          typeof item.portion_count === 'number' ? basicNutrients(recipe.nutrients, item.portion_count) : undefined;
+        return { ...item, name: recipe.name, nutrients };
       }
       return item;
     }) as T;
   }
 
   private async getUserConsumedItemsLatest(args: GetUserConsumedItemsLatestInput) {
-    try {
-      const items = await this.withNames(await this.client.getLatestConsumedItems(args.limit));
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Recently consumed items:\n\n${JSON.stringify(items, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get recently consumed items: ${error}`);
-    }
+    const items = await this.withNames(await this.client.getLatestConsumedItems(args.limit));
+    return { items };
   }
 
   private async setUserGoals(args: SetUserGoalsInput) {
-    try {
-      await this.client.updateGoals(args.goals, args.date);
-      const goals = await this.client.getGoals(args.date);
+    await this.client.updateGoals(args.goals, args.date);
 
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Successfully updated goals. Goals now:\n\n${JSON.stringify(goals, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to set goals: ${error}`);
-    }
+    return { ok: true };
   }
 
   private async getUserFastings() {
-    try {
-      const [countdowns, history] = await Promise.all([this.client.getFastingCountdowns(), this.client.getFastingHistory()]);
-      const active = countdowns === null ? 'No fasting countdown is active.' : `Fasting countdowns:\n\n${JSON.stringify(countdowns, null, 2)}`;
-      const completed = history.length === 0 ? 'No completed fasting periods.' : `Completed fasting periods:\n\n${JSON.stringify(history, null, 2)}`;
-
-      return {
-        content: [{ type: 'text' as const, text: `${active}\n\n${completed}` }],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get fastings: ${error}`);
-    }
+    const [countdowns, history] = await Promise.all([
+      this.client.getFastingCountdowns(),
+      this.client.getFastingHistory(),
+    ]);
+    return { countdowns, history };
   }
 
   private async getUserStreak() {
-    try {
-      const streak = await this.client.getStreak();
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Tracking streak by day:\n\n${JSON.stringify(streak, null, 2)}`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new Error(`Failed to get streak: ${error}`);
-    }
+    const streak = await this.client.getStreak();
+    return { streak };
   }
 
   private async getUserGoals(args: GetUserGoalsInput) {
     const client = this.client;
 
-    try {
-      const goals = await client.getGoals(args.date);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `User goals:\n\n${JSON.stringify(goals, null, 2)}`,
-          },
-        ],
-        structuredContent: goals,
-      };
-    } catch (error) {
-      throw new Error(`Failed to get user goals: ${error}`);
-    }
+    const goals = await client.getGoals(args.date);
+    return goals;
   }
 }
